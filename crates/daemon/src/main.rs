@@ -8,6 +8,7 @@ mod mfa;
 mod audit;
 mod url_source;
 mod api_keys;
+mod transcode;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -35,6 +36,8 @@ struct Args {
     #[arg(long)] remote_origin:Option<String>,
     /// Managed desktop child: gracefully stop when its private stdin pipe closes.
     #[arg(long)] shutdown_on_stdin_eof:bool,
+    /// Optional explicit installed FFmpeg executable for bounded media conversion.
+    #[arg(long)] ffmpeg:Option<PathBuf>,
     #[arg(long)] disable_dht:bool,
     #[arg(long)] disable_trackers:bool,
     #[arg(long)] enable_lsd:bool,
@@ -45,7 +48,7 @@ struct Args {
 struct App(Arc<Inner>);
 struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
-    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>, remote_enabled:std::sync::atomic::AtomicBool,
+    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>, remote_enabled:std::sync::atomic::AtomicBool, ffmpeg:Option<PathBuf>, transcodes:Arc<tokio::sync::Semaphore>,
     bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], SessionToken>>,
     attempts: Mutex<(Instant,u32)>, mfa_attempts:Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>, sockets:Arc<tokio::sync::Semaphore>,
 }
@@ -159,7 +162,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
 }
 async fn status(State(app):State<App>) -> ApiResult<Json<Value>> {
     let db=app.0.db.lock().map_err(internal)?;
-    Ok(Json(json!({"initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0","engine":if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"},"max_speed_kib":SpeedLimits::MAX_KIB})))
+    Ok(Json(json!({"initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0","engine":if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"},"max_speed_kib":SpeedLimits::MAX_KIB,"transcode_available":app.0.ffmpeg.is_some()})))
 }
 #[derive(Deserialize)] struct Setup { code:String, password:String, policy:String }
 async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<Value>> {
@@ -466,10 +469,11 @@ async fn main()->Result<()> {
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let remote=a.remote_origin.as_deref().map(remote_origin).transpose()?;ensure!(remote.is_none()||initialized,"complete local setup before enabling remote access");
     let remote_enabled=remote.is_some()&&get_setting(&db,"remote_disabled")?.as_deref()!=Some("1");
+    let ffmpeg=a.ffmpeg.map(|p|p.canonicalize()).transpose()?;if let Some(ref p)=ffmpeg{ensure!(p.is_file(),"invalid FFmpeg executable");}
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,remote_enabled:std::sync::atomic::AtomicBool::new(remote_enabled),origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,remote_enabled:std::sync::atomic::AtomicBool::new(remote_enabled),ffmpeg,transcodes:Arc::new(tokio::sync::Semaphore::new(2)),origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
     let routes=Router::new();
     #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
     let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/account/password",post(change_password)).route("/api/keys",get(api_keys::list).post(api_keys::create)).route("/api/keys/{id}/revoke",post(api_keys::revoke)).route("/api/security/events",get(security_events)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/remote/enabled",post(remote::enabled)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/files/mutate",post(files::mutate)).route("/api/media/position",get(files::position).post(files::save_position)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());

@@ -33,7 +33,7 @@ fn open_file(dir:Dir,path:&str)->anyhow::Result<std::fs::File>{
     let file=dir.open_with(name,&opts)?;
     anyhow::ensure!(file.metadata()?.is_file(),"not a regular file");Ok(file.into_std())
 }
-#[derive(Deserialize)]pub struct FileQuery{#[serde(default)]path:String,#[serde(default)]inline:bool,#[serde(default)]subtitle:bool}
+#[derive(Deserialize)]pub struct FileQuery{#[serde(default)]path:String,#[serde(default)]inline:bool,#[serde(default)]subtitle:bool,#[serde(default)]transcode:bool}
 pub async fn list(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Json<Value>>{
     let u=authorize(&app,&h)?;
     let result=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
@@ -131,6 +131,7 @@ fn subtitle_text(path:&str,file:std::fs::File)->anyhow::Result<String>{
 fn mime(path:&str)->Option<&'static str>{match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str(){"mp4"|"m4v"=>Some("video/mp4"),"webm"=>Some("video/webm"),"mp3"=>Some("audio/mpeg"),"wav"=>Some("audio/wav"),"ogg"|"oga"=>Some("audio/ogg"),"m4a"=>Some("audio/mp4"),"flac"=>Some("audio/flac"),"png"=>Some("image/png"),"jpg"|"jpeg"=>Some("image/jpeg"),"webp"=>Some("image/webp"),"gif"=>Some("image/gif"),_=>None}}
 pub async fn content(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Response>{
     let u=authorize(&app,&h)?;
+    if q.transcode{if q.subtitle||!matches!(Path::new(&q.path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mkv"|"webm"|"mp4"|"m4v"|"avi"|"ts"){return Err(invalid(()))}let app2=app.clone();let file=tokio::task::spawn_blocking(move||open_file(root(&app2,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;return super::transcode::stream(&app,file).await}
     if q.subtitle{let path=q.path;let text=tokio::task::spawn_blocking(move||{let file=open_file(root(&app,&u)?,&path)?;subtitle_text(&path,file)}).await.map_err(internal)?.map_err(invalid)?;return Ok(([(header::CONTENT_TYPE,"text/vtt; charset=utf-8")],text).into_response())}
     let content_type=if q.inline{mime(&q.path).ok_or_else(||invalid(()))?}else{"application/octet-stream"};
     let file=tokio::task::spawn_blocking(move||open_file(root(&app,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;

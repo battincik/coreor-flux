@@ -33,6 +33,11 @@ jobs:
           python-version: '3.12'
       - run: cargo build -p fluxd
       - run: python tests/smoke.py
+      - if: runner.os == 'Linux'
+        name: FFmpeg real stream qualification
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y ffmpeg)
+          FLUX_TEST_FFMPEG="$(command -v ffmpeg)" python -u tests/smoke.py Smoke.test_real_ffmpeg_stream
   web:
     runs-on: ubuntu-latest
     defaults:

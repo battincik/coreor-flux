@@ -332,4 +332,41 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(p.wait(timeout=15),0)
                 finally:
                     if p.poll() is None:p.kill();p.wait(timeout=10)
+    @unittest.skipUnless(os.environ.get("FLUX_TEST_FFMPEG"),"FFmpeg qualification enabled in Linux CI")
+    def test_real_ffmpeg_stream(self):
+        ffmpeg=os.environ["FLUX_TEST_FFMPEG"]
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
+            origin=f"http://127.0.0.1:{port}"
+            def req(path,body=None,token=None):
+                headers={}
+                if body is not None:headers["Content-Type"]="application/json"
+                if token:headers["Authorization"]="Bearer "+token
+                return urllib.request.urlopen(urllib.request.Request(origin+"/api"+path,data=None if body is None else json.dumps(body).encode(),headers=headers),timeout=30)
+            with open(root/"ffmpeg.log","w+") as log:
+                p=subprocess.Popen([str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--ffmpeg",ffmpeg],stdout=log,stderr=log)
+                try:
+                    for _ in range(150):
+                        if p.poll() is not None:self.fail("daemon exited")
+                        try:
+                            with req("/status") as res:
+                                self.assertTrue(json.load(res)["transcode_available"]);break
+                        except OSError:pass
+                        time.sleep(.1)
+                    else:self.fail("daemon startup timed out")
+                    log.seek(0);setup=re.search(r"Local setup code \(one time\): ([a-f0-9]{64})",log.read()).group(1)
+                    with req("/setup",{"code":setup,"password":"ffmpeg-password-123","policy":"vpn_required"}) as res:self.assertEqual(res.status,200)
+                    with req("/login",{"password":"ffmpeg-password-123"}) as res:token=json.load(res)["token"]
+                    source=root/"downloads"/"fixture.mkv"
+                    subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=160x120:rate=10","-t","1","-c:v","mpeg4","-y",str(source)],check=True,timeout=20)
+                    with self.assertRaises(urllib.error.HTTPError) as e:req("/files/content?transcode=true&path=fixture.mkv")
+                    self.assertEqual(e.exception.code,401);e.exception.close()
+                    with req("/files/content?transcode=true&path=fixture.mkv",token=token) as res:
+                        self.assertEqual(res.headers["Content-Type"],"video/mp4");data=res.read()
+                    self.assertIn(b"ftyp",data[:64]);self.assertIn(b"moof",data)
+                    subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-i","pipe:0","-f","null","-"],input=data,check=True,timeout=20)
+                finally:p.terminate();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()
