@@ -46,8 +46,15 @@ try{
  await page.getByRole('button',{name:'Add',exact:true}).click();
  await page.getByText('Added: 1 · Failed: 0',{exact:true}).waitFor();
  await page.getByText('fixture.bin',{exact:true}).first().waitFor();
+ const rootListing=page.waitForResponse(r=>r.url().endsWith('/api/files/list?path=')&&r.request().method()==='GET');
  await page.getByRole('button',{name:'Files & media',exact:true}).click();
- await page.getByText('existing',{exact:true}).first().waitFor();
+ const listing=await rootListing;assert.equal(listing.status(),200);
+ assert.ok((await listing.json()).entries.some(e=>e.directory&&e.name==='existing'));
+ const entry=page.locator('article.torrent').filter({has:page.getByText('▸ existing',{exact:true})});
+ const opened=page.waitForResponse(r=>r.url().endsWith('/api/files/list?path=existing')&&r.request().method()==='GET');
+ await entry.getByRole('button',{name:'Open folder',exact:true}).click();
+ assert.equal((await opened).status(),200);
+ await page.getByRole('heading',{name:'Files & media · /existing',exact:true}).waitFor();
  await page.setViewportSize({width:390,height:844});
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),'mobile horizontal overflow');
  await page.getByRole('button',{name:'Sign out',exact:true}).click();
