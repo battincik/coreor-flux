@@ -31,6 +31,8 @@ struct Args {
     #[arg(long)] downloads: PathBuf,
     /// Offline recovery of the primary administrator; requires the local data lock and terminal.
     #[arg(long)] recover_admin:bool,
+    /// Offline one-way migration of paused librqbit transfers to native; no payload deletion.
+    #[arg(long,conflicts_with="recover_admin")] migrate_to_native:bool,
     #[arg(long, default_value="apps/web/dist")] web: PathBuf,
     /// Incoming peer port; 0 disables the listener. Does not change web binding.
     #[arg(long, default_value_t=0)] peer_port:u16,
@@ -526,6 +528,20 @@ async fn main()->Result<()> {
     if a.recover_admin{recover_primary_admin(&db)?;return Ok(())}
     let backend=if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"};
     let previous=get_setting(&db,"engine_backend")?;
+    if a.migrate_to_native{
+        #[cfg(not(feature="native-engine"))] anyhow::bail!("migration requires native-engine build");
+        #[cfg(feature="native-engine")]{
+            use std::io::IsTerminal;
+            ensure!(previous.as_deref()==Some("librqbit"),"expected librqbit source database");
+            ensure!(std::io::stdin().is_terminal()&&std::io::stderr().is_terminal(),"migration requires an interactive local terminal");
+            ensure!(queue::entries(&db)?.is_empty(),"remove queue memberships and pause all transfers before migration");
+            eprintln!("Back up the data directory and verify all downloads are paused. Original session and payload files are retained. Type MIGRATE to confirm.");
+            let mut line=String::new();std::io::stdin().read_line(&mut line)?;ensure!(line.trim()=="MIGRATE","migration cancelled");
+            let count=flux_engine::migrate_librqbit(&root,&data.join("resume"))?;
+            let tx=db.unchecked_transaction()?;tx.execute("UPDATE settings SET value='libtorrent' WHERE key='engine_backend'",[])?;tx.execute("INSERT INTO settings(key,value) VALUES('remote_disabled','1') ON CONFLICT(key) DO UPDATE SET value='1'",[])?;audit::record(&tx,None,"engine_migrated")?;tx.commit()?;
+            eprintln!("Migrated {count} paused transfers; restart native daemon and verify files before resuming. Remote access disabled.");return Ok(())
+        }
+    }
     if let Some(ref v)=previous{ensure!(v==backend,"use a separate data directory for each engine; automatic migration is not enabled");}else if backend=="libtorrent"{ensure!(get_setting(&db,"password")?.is_none(),"native engine requires a new data directory until migration is supported");}
     db.execute("INSERT OR IGNORE INTO settings VALUES ('engine_backend',?1)",[backend])?;
     let state=data.join("resume");std::fs::create_dir_all(&state)?;

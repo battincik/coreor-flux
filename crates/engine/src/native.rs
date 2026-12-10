@@ -11,6 +11,14 @@ use rlibtorrent::{Session,SettingsPack,settings,AddTorrentParams,TorrentHandle,T
 use rusqlite::{Connection,params};
 use serde_json::{Value,json};
 use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::Mutex,time::{Instant,Duration}};
+mod migration;
+pub use migration::migrate_librqbit;
+fn init_store(db:&Connection)->Result<()>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY AUTOINCREMENT,hash TEXT UNIQUE NOT NULL,magnet TEXT,meta BLOB,folder TEXT NOT NULL,paused INTEGER NOT NULL,down INTEGER NOT NULL,up INTEGER NOT NULL,resume BLOB);")?;
+    let exists={let mut q=db.prepare("PRAGMA table_info(transfers)")?;let cols=q.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;cols.iter().any(|v|v=="file_priorities")};
+    if !exists{db.execute_batch("ALTER TABLE transfers ADD COLUMN file_priorities TEXT;")?;}
+    Ok(())
+}
 struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,hashes:HashMap<usize,String>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
 pub struct Engine{session:Session,root:PathBuf,network:NetworkOptions,store:Mutex<Store>,started:Instant,limits:Mutex<SpeedLimits>}
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
@@ -65,7 +73,7 @@ impl Engine{
     pub async fn open(root:PathBuf,state:PathBuf,limits:SpeedLimits,network:NetworkOptions)->Result<Self>{
         std::fs::create_dir_all(&state)?;
         let db=Connection::open(state.join("native.sqlite"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY AUTOINCREMENT,hash TEXT UNIQUE NOT NULL,magnet TEXT,meta BLOB,folder TEXT NOT NULL,paused INTEGER NOT NULL,down INTEGER NOT NULL,up INTEGER NOT NULL,resume BLOB);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;init_store(&db)?;
         let mut p=SettingsPack::new();
         let listen=if network.peer_port==0{"127.0.0.1:0".to_owned()}else if network.ipv4_only{format!("0.0.0.0:{}",network.peer_port)}else{format!("0.0.0.0:{0},[::]:{0}",network.peer_port)};
         p.set_str(settings::strings::LISTEN_INTERFACES,&listen)?;
@@ -75,15 +83,16 @@ impl Engine{
         let session=Session::new(&p)?;
         let mut handles=HashMap::new();let mut hashes=HashMap::new();
         {
-            let mut q=db.prepare("SELECT id,hash,magnet,meta,folder,paused,down,up,resume FROM transfers")?;
-            let rows=q.query_map([],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,u32>(6)?,r.get::<_,u32>(7)?,r.get::<_,Option<Vec<u8>>>(8)?)))?;
+            let mut q=db.prepare("SELECT id,hash,magnet,meta,folder,paused,down,up,resume,file_priorities FROM transfers")?;
+            let rows=q.query_map([],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,u32>(6)?,r.get::<_,u32>(7)?,r.get::<_,Option<Vec<u8>>>(8)?,r.get::<_,Option<String>>(9)?)))?;
             for row in rows{
-                let(id,hash,magnet,meta,folder,paused,down,up,resume)=row?;
+                let(id,hash,magnet,meta,folder,paused,down,up,resume,priorities)=row?;
                 let folder=PathBuf::from(folder).canonicalize()?;
                 ensure!(folder.starts_with(&root),"stored download path is outside root");
                 let mut a=match resume{Some(b)=>AddTorrentParams::from_resume_data(&b)?,None=>source_params(magnet,meta)?};
                 let info=a.info_hash();let hash_matches=info.v1().is_some_and(|v|hex(v.as_ref())==hash)||info.v2().is_some_and(|v|hex(v.as_ref())==hash);ensure!(hash_matches,"resume hash mismatch");
                 configure(&mut a,&folder,paused,SpeedLimits{download_kib:down,upload_kib:up},network)?;
+                if let Some(raw)=priorities{let logical:Vec<u8>=serde_json::from_str(&raw)?;let info=a.torrent_info().context("stored priorities require metadata")?;a.set_file_priorities(&expand_priorities(&info,&logical)?);}
                 handles.insert(id,session.add_torrent(&a)?);hashes.insert(id,hash);
             }
         }
@@ -140,7 +149,7 @@ impl Engine{
     pub async fn pause(&self,id:usize,paused:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if paused{h.pause()?;}else{h.resume()?;}s.db.execute("UPDATE transfers SET paused=?1 WHERE id=?2",params![paused,id])?;Ok(())}
     pub async fn select(&self,id:usize,ids:Vec<usize>)->Result<()>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;
-        let n=visible_indices(&info).len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&expand_priorities(&info,&p)?)?;Ok(())
+        let n=visible_indices(&info).len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;Ok(())
     }
     pub fn details(&self,id:usize)->Result<Value>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let Some(info)=h.torrent_info()?else{return Ok(json!({"files":null}))};let p=h.file_priorities()?;
@@ -152,7 +161,7 @@ impl Engine{
         anyhow::bail!("peer snapshot timed out")
     }
     pub fn change_rates(&self,id:usize,l:SpeedLimits)->Result<()>{let(d,u)=rates(l)?;let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.set_download_limit(d)?;h.set_upload_limit(u)?;s.db.execute("UPDATE transfers SET down=?1,up=?2 WHERE id=?3",params![l.download_kib,l.upload_kib,id])?;Ok(())}
-    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;h.prioritize_files(&expand_priorities(&info,&p)?)?;Ok(())}
+    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;Ok(())}
     pub fn sequential(&self,id:usize,enabled:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if enabled{h.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}else{h.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}Ok(())}
     pub fn recheck(&self,id:usize)->Result<()>{let s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_recheck()?;Ok(())}
     pub fn trackers(&self,id:usize,items:Vec<(String,u8)>)->Result<()>{ensure!(!self.network.disable_trackers,"trackers disabled");let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.replace_trackers(&items.into_iter().map(|(url,tier)|Tracker{url,tier}).collect::<Vec<_>>())?;Ok(())}
