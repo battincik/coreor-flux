@@ -24,6 +24,7 @@ fn no_symlinks(base:&Path,path:&Path)->Result<()>{
 /// Build an independent native database, atomically published after all records validate.
 /// Caller must hold the exclusive data-directory lock and explicitly select migration.
 pub fn migrate_librqbit(root:&Path,state:&Path)->Result<usize>{
+    let root=root.canonicalize()?;let root=root.as_path();
     let session=state.join("session.json");
     let legacy:Legacy=match session.symlink_metadata(){
         Ok(_)=>serde_json::from_slice(&read_bounded(&session,64*1024*1024)?)?,
