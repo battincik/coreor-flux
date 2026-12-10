@@ -19,8 +19,12 @@ permissions:
   contents: read
 jobs:
   libtorrent:
-    name: libtorrent v2/hybrid/WebSeed qualification (Linux)
-    runs-on: ubuntu-24.04
+    name: libtorrent v2/hybrid/WebSeed qualification (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
@@ -125,3 +129,127 @@ jobs:
           cargo test -p flux-engine --features native-engine --lib
           cargo build -p fluxd --features native-engine
           FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v
+
+  windows-native:
+    name: Native libtorrent (Windows ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            triplet: x64-windows-static-md
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            triplet: arm64-windows-static-md
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      RLT_PREBUILT_DIR: ${{ github.workspace }}/.native-ci
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+      FLUX_VCPKG_TRIPLET: ${{ matrix.triplet }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Prepare vcpkg and native ABI key
+        id: abi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          if (!$vcpkg) { $vcpkg = $env:VCPKG_ROOT }
+          if (!$vcpkg -or !(Test-Path "$vcpkg/vcpkg.exe")) { throw 'vcpkg is unavailable' }
+          $revision = git -C $vcpkg rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve vcpkg revision' }
+          "FLUX_VCPKG=$vcpkg" >> $env:GITHUB_ENV
+          "key=$revision-$env:VCToolsVersion-${{ matrix.triplet }}" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: windows-vcpkg-v1-${{ steps.abi.outputs.key }}
+      - name: Install native dependencies
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference='Stop'
+          & "$env:FLUX_VCPKG/vcpkg.exe" install --triplet $env:FLUX_VCPKG_TRIPLET boost-asio boost-chrono boost-config boost-crc boost-date-time boost-iterator boost-logic boost-multi-index boost-multiprecision boost-pool boost-random boost-scope-exit boost-system boost-variant openssl
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency installation failed' }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native
+          key: windows-native-rust-v1-${{ steps.abi.outputs.key }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: windows-native-rust-v1-${{ steps.abi.outputs.key }}-
+      - name: Resolve native source
+        id: native-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $meta = cargo metadata --manifest-path crates/engine-native/Cargo.toml --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $sys = @($meta.packages | Where-Object { $_.name -eq 'frostwire-rlibtorrent-sys' -and $_.version -eq '0.2.0' })
+          if ($sys.Count -ne 1) { throw 'Expected exactly one pinned native source' }
+          $source = Split-Path $sys[0].manifest_path
+          "FLUX_RLT_SOURCE=$source" >> $env:GITHUB_ENV
+          $hash = (Get-FileHash "$source/libtorrent/REVISION").Hash
+          "key=$hash" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        id: native-cache
+        with:
+          path: .native-ci
+          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+      - name: Build native C++ once (MSVC)
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference='Stop'
+          $prefix = "$env:FLUX_VCPKG/installed/$env:FLUX_VCPKG_TRIPLET"
+          $ssl = "$prefix/lib/libssl.lib"
+          $crypto = "$prefix/lib/libcrypto.lib"
+          if (!(Test-Path $ssl) -or !(Test-Path $crypto)) { throw 'OpenSSL static libraries missing' }
+          cmake -S "$env:FLUX_RLT_SOURCE/native" -B "$env:RLT_PREBUILT_DIR" -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_TOOLCHAIN_FILE=$env:FLUX_VCPKG/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$env:FLUX_VCPKG_TRIPLET" "-DRLT_LIBTORRENT_DIR=$env:FLUX_RLT_SOURCE/libtorrent" "-DRLT_LT_REVISION=$(Get-Content "$env:FLUX_RLT_SOURCE/libtorrent/REVISION")" "-DRLT_WEBTORRENT=OFF" "-Dstatic_runtime=OFF" "-DOPENSSL_ROOT_DIR=$prefix" "-DOPENSSL_SSL_LIBRARY=$ssl" "-DOPENSSL_CRYPTO_LIBRARY=$crypto" "-DOPENSSL_USE_STATIC_LIBS=TRUE" "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build "$env:RLT_PREBUILT_DIR" --target rlt --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
+      - name: Verify native static libraries and link aliases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if (!(Test-Path "$env:RLT_PREBUILT_DIR/rlt.lib") -or !(Test-Path "$env:RLT_PREBUILT_DIR/libtorrent/torrent-rasterbar.lib")) { throw 'Native libraries missing' }
+          # Upstream build.rs strips the lib prefix from OpenSSL's filename.
+          $lib = "$env:FLUX_VCPKG/installed/$env:FLUX_VCPKG_TRIPLET/lib"
+          Copy-Item "$lib/libssl.lib" "$lib/ssl.lib" -Force
+          Copy-Item "$lib/libcrypto.lib" "$lib/crypto.lib" -Force
+      - uses: actions/cache/save@v4
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        with:
+          path: .native-ci
+          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+      - name: Actual protocol qualification
+        shell: pwsh
+        timeout-minutes: 8
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - name: Native engine and daemon smoke
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          cargo test -p flux-engine --features native-engine --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p fluxd --features native-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:FLUX_BINARY="$env:CARGO_TARGET_DIR/$env:CARGO_BUILD_TARGET/debug/fluxd.exe"
+          python -u tests/smoke.py -v
