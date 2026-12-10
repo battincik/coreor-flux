@@ -66,3 +66,5 @@ CI evidence: commit c284a35 passed all desktop cargo checks and standard Windows
 Phase 1 closure work: native Tauri sign-in autostart checkbox (default off, uses explicit canonical startup arguments and hidden tray mode); no privileged remote IPC. Added existing download subfolder picker within the authorized root, mobile layout adjustments and real Chromium E2E using a local daemon with actual generated torrent upload. Browser and OS registration results require CI / actual desktop session verification. No phase is declared closed by source changes alone.
 
 Autostart qualification failed with E0308 on 67e4c1f (init expected Vec<&str>); replaced with supported Builder::args. Browser E2E did not execute because ubuntu-latest moved to 26.04 unsupported by pinned Playwright 1.56.1. Linux runner pinned to 24.04; test is retained. Desktop unit tests now run in CI. Results pending.
+
+Phase 2 history now supports persisted recording/retention, server-side event/name/hash filtering, cursor pagination and browser JSON/CSV export with spreadsheet-formula neutralization. Export is filtered and bounded to 20,000 rows. Added settings/search tests. New CI pending.
