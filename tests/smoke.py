@@ -17,7 +17,8 @@ class Smoke(unittest.TestCase):
                     try:
                         with urllib.request.urlopen(request,timeout=10) as res:
                             b=res.read(); return res.status,json.loads(b) if b else None
-                    except urllib.error.HTTPError as e: return e.code,None
+                    except urllib.error.HTTPError as e:
+                        with e:return e.code,None
                 try:
                     for _ in range(100):
                         if p.poll() is not None: self.fail("Daemon terminated")
@@ -99,7 +100,8 @@ class Smoke(unittest.TestCase):
                 try:
                     with urllib.request.urlopen(request,timeout=15) as res:
                         b=res.read();return res.status,json.loads(b) if b else None
-                except urllib.error.HTTPError as e:return e.code,None
+                except urllib.error.HTTPError as e:
+                    with e:return e.code,None
             def ready(p):
                 for _ in range(150):
                     if p.poll() is not None:self.fail("Daemon terminated")
@@ -189,4 +191,92 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/history",token=token),(200,{"history":[]}))
                 finally:
                     p.terminate();p.wait(timeout=10)
+    def test_mfa_remote_origin_and_websocket(self):
+        import base64, hashlib, hmac, struct
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            binary=pathlib.Path("target/debug/fluxd"+(".exe" if os.name=="nt" else "")).resolve()
+            cmd=[str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--disable-dht","--disable-trackers"]
+            password="test-password-only-123"
+            origin=f"http://127.0.0.1:{port}"
+            def req(path,body=None,token=None,headers=None):
+                h=dict(headers or {})
+                if token:h["Authorization"]="Bearer "+token
+                if body is not None:h["Content-Type"]="application/json"
+                request=urllib.request.Request(origin+"/api"+path,data=None if body is None else json.dumps(body).encode(),headers=h)
+                try:
+                    with urllib.request.urlopen(request,timeout=10) as res:
+                        b=res.read();return res.status,json.loads(b) if b else None,res.headers
+                except urllib.error.HTTPError as e:
+                    with e:
+                        try:b=json.loads(e.read())
+                        except ValueError:b=None
+                        return e.code,b,e.headers
+            def ready(p):
+                for _ in range(150):
+                    if p.poll() is not None:self.fail("Daemon terminated")
+                    try:
+                        if req("/status")[0]==200:return
+                    except OSError:pass
+                    time.sleep(.1)
+                self.fail("Daemon not ready")
+            def websocket(token,ws_origin):
+                sock=socket.create_connection(("127.0.0.1",port),timeout=8)
+                key=base64.b64encode(os.urandom(16)).decode()
+                request=f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ws_origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: flux.v1, auth.{token}\r\n\r\n"
+                sock.sendall(request.encode())
+                stream=sock.makefile("rb")
+                status=int(stream.readline().split()[1])
+                headers={}
+                while True:
+                    line=stream.readline()
+                    if line in (b"\r\n",b""):break
+                    a,b=line.decode().split(":",1);headers[a.lower()]=b.strip()
+                return sock,stream,status,headers
+            with open(root/"mfa.log","w+") as log:
+                p=subprocess.Popen(cmd,stdout=log,stderr=log)
+                try:
+                    ready(p);log.seek(0);setup=re.search(r"Local setup code \(one time\): ([a-f0-9]{64})",log.read()).group(1)
+                    self.assertEqual(req("/setup",{"code":setup,"password":password,"policy":"vpn_required"})[0],200)
+                    status,body,headers=req("/login",{"password":password});self.assertEqual(status,200);token=body["token"]
+                    self.assertEqual(req("/mfa",token=token)[1],{"enabled":False,"recovery_remaining":0})
+                    status,body,_=req("/mfa/start",{"password":password},token);self.assertEqual(status,200)
+                    key=base64.b32decode(body["secret"]);step=int(time.time())//30
+                    mac=hmac.new(key,struct.pack(">Q",step),hashlib.sha1).digest();offset=mac[-1]&15
+                    code=f"{(int.from_bytes(mac[offset:offset+4],'big')&0x7fffffff)%1000000:06d}"
+                    status,body,_=req("/mfa/confirm",{"code":code},token);self.assertEqual(status,200);codes=body["recovery_codes"];self.assertEqual(len(set(codes)),10)
+                    self.assertEqual(req("/login",{"password":password})[:2],(401,{"error":"mfa_required"}))
+                    self.assertEqual(req("/login",{"password":password,"code":code})[:2],(401,{"error":"mfa_invalid"}))
+                    status,body,_=req("/login",{"password":password,"code":codes[0]});self.assertEqual(status,200);new=body["token"]
+                    self.assertEqual(req("/mfa",token=new)[1]["recovery_remaining"],9)
+                    self.assertEqual(req("/me",headers={"Cookie":"flux_media="+new})[0],401)
+                    for auth,where,expected in [(new,"https://evil.example",403),("0"*64,origin,401),(new,origin,101)]:
+                        sock,stream,status,headers=websocket(auth,where)
+                        try:
+                            self.assertEqual(status,expected)
+                            if expected==101:
+                                self.assertEqual(headers.get("sec-websocket-protocol"),"flux.v1")
+                                first,second=stream.read(2);n=second&127
+                                if n==126:n=int.from_bytes(stream.read(2),"big")
+                                elif n==127:n=int.from_bytes(stream.read(8),"big")
+                                self.assertEqual(first&15,1)
+                                self.assertEqual(json.loads(stream.read(n))["error"],"network_locked")
+                        finally:stream.close();sock.close()
+                    self.assertEqual(req("/mfa/disable",{"password":password,"code":codes[1]},new)[0],204)
+                    self.assertEqual(req("/me",token=token)[0],401)
+                    self.assertEqual(req("/mfa",token=new)[1]["enabled"],False)
+                finally:p.terminate();p.wait(timeout=10)
+                p=subprocess.Popen(cmd+["--remote-origin","https://flux.example.test"],stdout=log,stderr=log)
+                try:
+                    ready(p);host={"Host":"flux.example.test"};same={**host,"Origin":"https://flux.example.test"}
+                    self.assertEqual(req("/login",{"password":password},headers=host)[0],403)
+                    self.assertEqual(req("/login",{"password":password},headers={**host,"Origin":"https://evil.example"})[0],403)
+                    self.assertEqual(req("/setup",{},headers=same)[0],403)
+                    status,body,headers=req("/login",{"password":password},headers=same);self.assertEqual(status,200);self.assertIn("Secure",headers["Set-Cookie"]);new=body["token"]
+                    self.assertEqual(req("/me",token=new,headers=host)[0],200)
+                    self.assertEqual(req("/logout",{},new,host)[0],403)
+                    self.assertEqual(req("/logout",{},new,same)[0],204)
+                finally:p.terminate();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()

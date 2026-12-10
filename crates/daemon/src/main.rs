@@ -136,7 +136,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
     }
     // Central deny-by-default authorization for every management endpoint.
     if path.starts_with("/api/")&&!matches!(path,"/api/status"|"/api/setup"|"/api/login"){
-        if !h.contains_key(header::AUTHORIZATION)&&path!="/api/events"&&path!="/api/files/content"{return denied().into_response()}
+        if !h.contains_key(header::AUTHORIZATION){if path=="/api/events"{if !h.contains_key("sec-websocket-protocol"){return denied().into_response()}}else if path=="/api/files/content"{if h.contains_key("sec-websocket-protocol")||!h.contains_key(header::COOKIE){return denied().into_response()}}else{return denied().into_response()}}
         let u=match authorize(&app,h){Ok(u)=>u,Err(e)=>return e.into_response()};
         if u.role!="admin"{
             let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke"|"/api/events"|"/api/mfa"|"/api/mfa/start"|"/api/mfa/confirm"|"/api/mfa/disable")||

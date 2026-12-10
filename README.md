@@ -31,3 +31,6 @@ After completing setup locally, an administrator may start with `--remote-origin
 `cargo run -p fluxd --features native-engine -- --data ./native-data --downloads ./native-downloads` builds the actual daemon against libtorrent. Use a fresh data and download directory. Do not reuse librqbit state until migration is implemented. Native build requires C++17, CMake, Boost headers and OpenSSL development libraries. Native backend tests are a separate CI job; this is not a stable distribution.
 
 Authenticated `/api/events` WebSocket uses subprotocols `flux.v1` and `auth.<session token>`; browser uses same-origin WS/WSS and falls back to HTTP when unavailable. The remote access screen reads local tunnel-client status only; no command execution endpoint accepts arbitrary input.
+
+### Optional 2FA
+Open Account security after login, re-enter the password, add the displayed key to a TOTP authenticator (6 digits, SHA-1, 30 seconds), and confirm the code. Save the ten one-time recovery codes offline. Login accepts a current code or a recovery code when 2FA is enabled. Enrollment expires after ten minutes; enabling or disabling revokes other sessions. TOTP secrets are stored in the local data directory; protect it with OS permissions and disk encryption. Passkeys are not implemented yet.
