@@ -178,6 +178,13 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/media/position",{"path":"movie.mp4","seconds":12},operator)[0],204)
                     self.assertEqual(req("/media/position?path=movie.mp4",token=operator),(200,{"seconds":12}))
                     self.assertEqual(req("/media/position?path=movie.mp4",token=token),(200,{"seconds":0}))
+                    status,result=req("/keys",{"label":"monitor","days":1,"remote":False,"password":"operator-password-123"},operator);self.assertEqual(status,200);key=result["key"]
+                    self.assertEqual(req("/torrents",token=key),(200,{"torrents":[]}))
+                    self.assertEqual(req("/torrents",{"magnet":"magnet:?xt=urn:btih:0000000000000000000000000000000000000000","folder":"","paused":True},key)[0],403)
+                    self.assertEqual(req("/keys",token=key)[0],403)
+                    kid=req("/keys",token=operator)[1]["keys"][0]["id"]
+                    self.assertEqual(req("/keys/"+str(kid)+"/revoke",{},operator)[0],204)
+                    self.assertEqual(req("/torrents",token=key)[0],401)
                     self.assertEqual(req("/files/list?path=../",token=operator)[0],400)
                     self.assertEqual(req("/users/"+str(uid)+"/disable",{},token)[0],204)
                     self.assertEqual(req("/me",token=operator)[0],401)

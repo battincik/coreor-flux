@@ -27,7 +27,7 @@ pub async fn enabled(State(app):State<App>,h:HeaderMap,Json(b):Json<Enabled>)->A
     if b.enabled&&(!local||app.0.remote.is_none()){return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
     // Disable first, so requests fail closed even if persistence fails.
     if !b.enabled{app.0.remote_enabled.store(false,Ordering::Release);app.0.tokens.lock().map_err(internal)?.retain(|_,s|!s.remote);}
-    {let db=app.0.db.lock().map_err(internal)?;db.execute("INSERT INTO settings(key,value) VALUES('remote_disabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[if b.enabled{"0"}else{"1"}]).map_err(internal)?;}
+    {let db=app.0.db.lock().map_err(internal)?;db.execute("INSERT INTO settings(key,value) VALUES('remote_disabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[if b.enabled{"0"}else{"1"}]).map_err(internal)?;if !b.enabled{db.execute("DELETE FROM api_keys WHERE remote=1",[]).map_err(internal)?;}}
     if b.enabled{app.0.remote_enabled.store(true,Ordering::Release);}
     audit_event(&app,Some(u.id),if b.enabled{"remote_enabled"}else{"remote_disabled"});
     Ok(StatusCode::NO_CONTENT)

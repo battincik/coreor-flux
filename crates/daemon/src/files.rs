@@ -66,6 +66,10 @@ fn range(raw:Option<&str>,size:u64)->Option<(u64,u64,bool)>{
 pub fn migrate(db:&Connection)->rusqlite::Result<()>{
     db.execute_batch("CREATE TABLE IF NOT EXISTS media_positions(user_id INTEGER NOT NULL REFERENCES users(id),path TEXT NOT NULL,seconds INTEGER NOT NULL,updated INTEGER NOT NULL DEFAULT(unixepoch()),PRIMARY KEY(user_id,path));")
 }
+fn overlaps(a:&std::path::Path,b:&std::path::Path)->bool{
+    #[cfg(windows)]{let x=std::path::PathBuf::from(a.to_string_lossy().to_lowercase());let y=std::path::PathBuf::from(b.to_string_lossy().to_lowercase());return x.starts_with(&y)||y.starts_with(&x)}
+    #[cfg(not(windows))]{a.starts_with(b)||b.starts_with(a)}
+}
 fn protected_path(app:&App,u:&super::accounts::User,path:&str)->anyhow::Result<std::path::PathBuf>{
     let p=parts(path)?;anyhow::ensure!(!p.is_empty(),"cannot modify root");
     if u.role=="admin"{anyhow::ensure!(!(p.len()==1&&p[0].starts_with("user-")&&p[0][5..].bytes().all(|b|b.is_ascii_digit())),"protected user root");}
@@ -80,7 +84,7 @@ pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->Api
     let target=if b.action=="rename"{let name=b.new_name.as_deref().ok_or_else(||invalid(()))?;if parts(name).map_err(invalid)?.len()!=1{return Err(invalid(()))}let mut path=b.path.split('/').collect::<Vec<_>>();path.pop();path.push(name);Some(protected_path(&app,&u,&path.join("/")).map_err(invalid)?)}else if b.action=="delete"&&b.new_name.is_none(){None}else{return Err(invalid(()))};
     // Conservative: never move/delete a torrent's configured directory, its contents or an ancestor.
     if let Some(engine)=app.0.engine.lock().await.clone(){for t in engine.list(){let folder=t.folder;
-        if source.starts_with(&folder)||folder.starts_with(&source)||target.as_ref().is_some_and(|p|p.starts_with(&folder)||folder.starts_with(p)){return Err(ErrCode(StatusCode::CONFLICT,"file_in_use"))}
+        if overlaps(&source,&folder)||target.as_ref().is_some_and(|p|overlaps(p,&folder)){return Err(ErrCode(StatusCode::CONFLICT,"file_in_use"))}
     }}
     let actor=u.id;let app2=app.clone();let event=if target.is_some(){"file_renamed"}else{"file_deleted"};
     tokio::task::spawn_blocking(move||->anyhow::Result<()>{
