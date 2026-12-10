@@ -12,3 +12,16 @@ serde_json = "1"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tempfile = "3"
+
+[features]
+default = []
+native-engine = ["dep:frostwire-rlibtorrent", "dep:rusqlite"]
+
+[dependencies.frostwire-rlibtorrent]
+version = "=0.2.0"
+optional = true
+
+[dependencies.rusqlite]
+version = "0.37"
+features = ["bundled"]
+optional = true

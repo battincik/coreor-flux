@@ -147,7 +147,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
 }
 async fn status(State(app):State<App>) -> ApiResult<Json<Value>> {
     let db=app.0.db.lock().map_err(internal)?;
-    Ok(Json(json!({"initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0"})))
+    Ok(Json(json!({"initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0","engine":if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"}})))
 }
 #[derive(Deserialize)] struct Setup { code:String, password:String, policy:String }
 async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<Value>> {
@@ -300,6 +300,7 @@ async fn enqueue(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(m):
 async fn queue_tick(app:&App,clock:&mut queue::SeedClock)->anyhow::Result<()>{
     let _g=app.0.mutations.lock().await;
     let Some(e)=app.0.engine.lock().await.clone() else{return Ok(())};
+    e.checkpoint()?;
     let rows=e.list();
     let (mut q,s,limits)={
         let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;
@@ -338,6 +339,10 @@ async fn main()->Result<()> {
     let db=Connection::open(data.join("flux.sqlite"))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
     catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;
+    let backend=if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"};
+    let previous=get_setting(&db,"engine_backend")?;
+    if let Some(ref v)=previous{ensure!(v==backend,"use a separate data directory for each engine; automatic migration is not enabled");}else if backend=="libtorrent"{ensure!(get_setting(&db,"password")?.is_none(),"native engine requires a new data directory until migration is supported");}
+    db.execute("INSERT OR IGNORE INTO settings VALUES ('engine_backend',?1)",[backend])?;
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let remote=a.remote_origin.as_deref().map(remote_origin).transpose()?;ensure!(remote.is_none()||initialized,"complete local setup before enabling remote access");

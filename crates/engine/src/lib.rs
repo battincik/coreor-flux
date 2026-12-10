@@ -36,7 +36,13 @@ pub struct NetworkOptions{
     pub peer_port:u16,pub disable_dht:bool,pub disable_trackers:bool,
     pub enable_lsd:bool,pub ipv4_only:bool,pub peer_limit:Option<usize>,
 }
+#[cfg(feature="native-engine")]
+mod native;
+#[cfg(feature="native-engine")]
+pub use native::Engine;
+#[cfg(not(feature="native-engine"))]
 pub struct Engine(Arc<Session>);
+#[cfg(not(feature="native-engine"))]
 impl Engine {
     pub async fn open(root: PathBuf, state: PathBuf, limits: SpeedLimits, network:NetworkOptions) -> Result<Self> {
         let mut opts = SessionOptions {
@@ -104,6 +110,7 @@ impl Engine {
     // Deliberately keep physical files until platform-safe deletion is implemented.
     pub async fn forget(&self, id: usize) -> Result<()> { self.0.delete(id.into(), false).await?; Ok(()) }
     pub async fn stop(&self) { self.0.stop().await; }
+    pub fn checkpoint(&self)->Result<()>{Ok(())}
 }
 
 #[cfg(test)] mod speed_tests {

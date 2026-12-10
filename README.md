@@ -26,3 +26,6 @@ Optional CLI parameters: `--peer-port 51413` enables incoming TCP/uTP on the dis
 
 ### Phase 3 development access
 After completing setup locally, an administrator may start with `--remote-origin https://your-host.example` and configure a trusted reverse proxy to `http://127.0.0.1:9091`, preserving Host. The daemon always binds loopback. Non-local writes require the exact HTTPS Origin; remote setup is denied. Forwarded client-IP headers are not trusted as authentication. This is a development-only private-network integration; do not expose publicly until security gates pass. Accounts and sessions are local; the first username is `admin`.
+
+### Native engine development build (Linux qualification)
+`cargo run -p fluxd --features native-engine -- --data ./native-data --downloads ./native-downloads` builds the actual daemon against libtorrent. Use a fresh data and download directory. Do not reuse librqbit state until migration is implemented. Native build requires C++17, CMake, Boost headers and OpenSSL development libraries. Native backend tests are a separate CI job; this is not a stable distribution.

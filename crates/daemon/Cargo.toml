@@ -22,3 +22,7 @@ fs2 = "0.4"
 url = "2"
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+default = []
+native-engine = ["flux-engine/native-engine"]
