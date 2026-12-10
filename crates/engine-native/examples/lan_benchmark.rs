@@ -2,7 +2,7 @@
 use anyhow::{Context,Result,ensure};
 use flux_engine_native::{NativeEngine,Format,create,inspect};
 use rlibtorrent::{SettingsPack,settings};
-use std::{net::{SocketAddr,IpAddr},time::{Instant,Duration},path::{Path,PathBuf},io::{Read,Write}};
+use std::{net::SocketAddr,time::{Instant,Duration},path::{Path,PathBuf},io::{Read,Write}};
 fn settings_for(bind:SocketAddr)->Result<SettingsPack>{
     ensure!(!bind.ip().is_unspecified()&&!bind.ip().is_multicast(),"explicit test interface required");
     let mut p=SettingsPack::new();
@@ -56,7 +56,7 @@ fn main()->Result<()>{
         ensure!(!peer.ip().is_unspecified()&&!peer.ip().is_multicast()&&!peer.ip().is_loopback()&&peer.ip()!=bind.ip(),"use a different host on the controlled LAN");
         let mut meta=Vec::new();std::fs::File::open(&metainfo)?.take(4*1024*1024+1).read_to_end(&mut meta)?;
         ensure!(meta.len()<=4*1024*1024,"metainfo too large");
-        let info=inspect(&meta)?;let files=info.files();ensure!(files.len()==1&&files[0].path=="flux-benchmark.bin"&&files[0].size>=256*1048576,"not a generated benchmark fixture");
+        let info=inspect(&meta)?;let files:Vec<_>=info.files().into_iter().filter(|f|f.flags&1==0).collect();ensure!(files.len()==1&&files[0].path=="flux-benchmark.bin"&&(256*1048576..=16384i64*1048576).contains(&files[0].size),"not a generated benchmark fixture");
         // Reject tracker/webseed-bearing metadata; the harness never discovers public peers.
         let params=rlibtorrent::AddTorrentParams::from_bytes(&meta)?;
         ensure!(params.trackers().is_empty()&&params.url_seeds().is_empty(),"unexpected external sources");
@@ -70,12 +70,11 @@ fn main()->Result<()>{
         let ticks=cpu_ticks().zip(before).map(|(a,b)|a.saturating_sub(b));
         println!("FLUX_LAN_BENCHMARK bytes={bytes} seconds={elapsed:.3} mbps={:.2} peak_mbps={:.2} startup_ms={startup} cpu_ticks={ticks:?} initial_rss={initial_rss:?} final_rss={:?}",bytes as f64*8.0/elapsed/1e6,peak as f64*8.0/1e6,rss());
         ensure!(std::fs::metadata(folder.join("flux-benchmark.bin"))?.len()==bytes as u64,"payload length mismatch");
-        // Completion already verifies pieces; force an additional recheck for independent integrity.
-        engine.recheck(&h)?;
-        // Do not accept a stale completed status before the recheck begins.
-        std::thread::sleep(Duration::from_secs(1));
-        wait(Duration::from_secs(600),||h.status().is_ok_and(|s|s.is_finished))?;
-        println!("PASS native payload completion and recheck");
+        let mut actual=std::fs::File::open(folder.join("flux-benchmark.bin"))?;let mut block=vec![0u8;1048576];let mut state=0x7927ba554012beefu64;
+        ensure!(bytes%1048576==0,"unexpected fixture length");
+        for _ in 0..bytes/1048576{actual.read_exact(&mut block)?;for chunk in block.chunks_exact(8){state^=state<<13;state^=state>>7;state^=state<<17;ensure!(chunk==state.to_le_bytes(),"fixture content mismatch");}}
+        ensure!(actual.read(&mut [0u8;1])?==0,"unexpected trailing data");
+        println!("PASS native payload completion and independent byte comparison");
     }else{anyhow::bail!("mode must be seed or receive")}
     Ok(())
 }

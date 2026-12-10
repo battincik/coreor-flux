@@ -251,3 +251,99 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     assert_eq!(std::fs::read(dst.join("dht.bin")).unwrap(),payload);
     stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
+
+#[test]fn pex_fixture_discovery(){
+    use rlibtorrent::Entry;
+    use std::io::Read;
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("pex.bin");std::fs::write(&file,&payload).unwrap();
+    let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
+    let info=inspect(&meta).unwrap();let hash=info.info_hash().v1().unwrap().as_ref().to_vec();
+    let a=NativeEngine::new(&transport_settings(true,false,false)).unwrap();until(||a.port()!=0);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let relay=listener.local_addr().unwrap();let mut compact=vec![127,0,0,1];compact.extend_from_slice(&a.port().to_be_bytes());
+    let sent=Arc::new(AtomicBool::new(false));let marker=sent.clone();
+    let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+    let worker=std::thread::spawn(move||->std::io::Result<()>{
+        let start=Instant::now();
+        let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,Err(_) if start.elapsed()<Duration::from_secs(45)=>std::thread::sleep(Duration::from_millis(20)),Err(e)=>return Err(e)}};
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut handshake=[0u8;68];socket.read_exact(&mut handshake)?;
+        assert_eq!(&handshake[28..48],hash.as_slice());assert_ne!(handshake[25]&0x10,0,"BEP 10 handshake missing");
+        let mut response=handshake;response[20..28].fill(0);response[25]=0x10;response[48..68].copy_from_slice(b"-FX0100-PEXFIXTURE12");socket.write_all(&response)?;
+        fn extended(socket:&mut TcpStream,id:u8,entry:Entry)->std::io::Result<()>{
+            let bytes=entry.encode();socket.write_all(&((bytes.len()+2)as u32).to_be_bytes())?;socket.write_all(&[20,id])?;socket.write_all(&bytes)
+        }
+        extended(&mut socket,0,Entry::dict().with("m",Entry::dict().with("ut_pex",Entry::Int(1))).with("p",Entry::Int(i64::from(relay.port()))))?;
+        let mut id=None;
+        for _ in 0..32{
+            let mut len=[0u8;4];socket.read_exact(&mut len)?;let len=u32::from_be_bytes(len)as usize;
+            if len==0{continue}assert!(len<=65536);
+            let mut body=vec![0;len];socket.read_exact(&mut body)?;
+            if body.starts_with(&[20,0]){
+                let message=Entry::decode(&body[2..]).unwrap();
+                id=message.get("m").and_then(|m|m.get("ut_pex")).and_then(Entry::as_int).and_then(|v|u8::try_from(v).ok()).filter(|v|*v!=0);break
+            }
+        }
+        let id=id.expect("native peer did not negotiate PEX");
+        extended(&mut socket,id,Entry::dict().with("added",Entry::Bytes(compact)).with("added.f",Entry::Bytes(vec![2])).with("dropped",Entry::Bytes(vec![])))?;
+        marker.store(true,Ordering::Relaxed);
+        let start=Instant::now();while !signal.load(Ordering::Relaxed)&&start.elapsed()<Duration::from_secs(60){std::thread::sleep(Duration::from_millis(50));}
+        Ok(())
+    });
+    let b=NativeEngine::new(&transport_settings(true,false,false)).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    // The relay has no payload and only advertises the seeder through BEP 11.
+    h.connect_peer("127.0.0.1",relay.port(),0,0).unwrap();
+    until(||h.status().is_ok_and(|s|s.is_finished));
+    assert!(sent.load(Ordering::Relaxed));assert_eq!(std::fs::read(dst.join("pex.bin")).unwrap(),payload);
+    stop.store(true,Ordering::Relaxed);worker.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore="Run explicitly inside isolated Linux multicast namespace"]
+fn lsd_fixture_discovery(){
+    let address=std::env::var("FLUX_LSD_BIND").expect("isolated interface");
+    let mut p=transport_settings(true,false,false);
+    p.set_str(settings::strings::LISTEN_INTERFACES,&format!("{address}:0")).unwrap();
+    p.set_bool(settings::bools::ENABLE_LSD,true).unwrap();
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("lsd.bin");std::fs::write(&file,&payload).unwrap();
+    let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
+    let info=inspect(&meta).unwrap();let hash:String=info.info_hash().v1().unwrap().as_ref().iter().map(|b|format!("{b:02x}")).collect();
+    let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    let sock=std::net::UdpSocket::bind(format!("{address}:0")).unwrap();sock.set_multicast_loop_v4(true).unwrap();sock.set_multicast_ttl_v4(1).unwrap();
+    let announce=format!("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: {}\r\nInfohash: {hash}\r\ncookie: 12345678\r\n\r\n",a.port());
+    let start=Instant::now();while !h.status().is_ok_and(|s|s.is_finished){
+        assert!(start.elapsed()<Duration::from_secs(60),"LSD-only transfer timed out");
+        sock.send_to(announce.as_bytes(),"239.192.152.143:6771").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(std::fs::read(dst.join("lsd.bin")).unwrap(),payload);
+}
+
+#[test]
+#[ignore="Run explicitly with a generated trusted test CA and HTTPS tracker"]
+fn https_tracker_discovery(){
+    use std::process::{Command,Stdio,Child};
+    struct Server(Child);impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("tls.bin");std::fs::write(&file,&payload).unwrap();
+    let mut p=transport_settings(true,false,false);p.set_bool(settings::bools::VALIDATE_HTTPS_TRACKERS,true).unwrap();p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();
+    let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);
+    let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/https-tracker.py");
+    let mut server=Server(Command::new("python3").arg(script).arg(a.port().to_string()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut line=String::new();BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port:u16=line.trim().parse().expect("HTTPS tracker failed to start");
+    let meta=create(&file,Format::V1,16384,true,&[format!("https://127.0.0.1:{port}/announce")],&[]).unwrap();
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    until(||h.status().is_ok_and(|s|s.is_finished));
+    assert_eq!(std::fs::read(dst.join("tls.bin")).unwrap(),payload);
+}

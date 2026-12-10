@@ -83,6 +83,29 @@ jobs:
       - name: Run protocol qualification
         timeout-minutes: 5
         run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - if: matrix.os == 'ubuntu-24.04'
+        name: Isolated multicast LSD and trusted HTTPS tracker qualification
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          certdir="$(mktemp -d)"
+          ns="flux-lsd"
+          cleanup(){ sudo ip netns del "$ns" 2>/dev/null || true; rm -rf "$certdir"; }
+          trap cleanup EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Flux-Test-CA -keyout "$certdir/ca.key" -out "$certdir/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 -keyout "$certdir/server.key" -out "$certdir/server.csr"
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$certdir/extensions"
+          openssl x509 -req -in "$certdir/server.csr" -CA "$certdir/ca.pem" -CAkey "$certdir/ca.key" -CAcreateserial -days 1 -extfile "$certdir/extensions" -out "$certdir/server.pem"
+          SSL_CERT_FILE="$certdir/ca.pem" FLUX_TEST_TLS_CERT="$certdir/server.pem" FLUX_TEST_TLS_KEY="$certdir/server.key" cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities https_tracker_discovery -- --ignored --exact --nocapture
+          binary="$(cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities --no-run --message-format=json | python3 -c 'import json,sys; print(next(x["executable"] for l in sys.stdin for x in [json.loads(l)] if x.get("executable") and x.get("target",{}).get("name")=="capabilities"))')"
+          test -x "$binary"
+          sudo ip netns add "$ns"
+          sudo ip -n "$ns" link set lo up
+          sudo ip -n "$ns" link add flux0 type dummy
+          sudo ip -n "$ns" addr add 10.77.0.1/24 dev flux0
+          sudo ip -n "$ns" link set flux0 up multicast on
+          sudo ip -n "$ns" route add 239.192.152.143/32 dev flux0
+          sudo ip netns exec "$ns" env FLUX_LSD_BIND=10.77.0.1 "$binary" --ignored --exact lsd_fixture_discovery --nocapture
       - name: Compile and run native engine unit tests
         timeout-minutes: 5
         run: cargo test -p flux-engine --features native-engine --lib -- --nocapture
