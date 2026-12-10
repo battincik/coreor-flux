@@ -137,6 +137,8 @@ class Smoke(unittest.TestCase):
                     until(token,lambda t:t["id"]==tid and t["paused"] and t["queue"] is None)
                     self.assertEqual(req("/settings/speed",{"download_kib":2048,"upload_kib":512},token)[0],200)
                     self.assertEqual(req("/session/stats",token=token)[0],200)
+                    for url in ("http://example.org/file.torrent","https://127.0.0.1/file.torrent","https://[::1]/file.torrent"):
+                        self.assertEqual(req("/torrents",{"url":url,"folder":"","paused":True},token)[0],400)
                     if req("/status")[1]["engine"]=="libtorrent":
                         for fmt in ("v2","hybrid"):
                             (root/"downloads"/f"{fmt}.bin").write_bytes(("fixture-"+fmt).encode())

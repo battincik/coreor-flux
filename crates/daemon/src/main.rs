@@ -6,6 +6,7 @@ mod files;
 mod remote;
 mod mfa;
 mod audit;
+mod url_source;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -275,14 +276,22 @@ fn destination(root:&std::path::Path, folder:&str)->Result<PathBuf>{
     let m=std::fs::symlink_metadata(&p)?; ensure!(!m.file_type().is_symlink() && m.is_dir(),"unsafe folder");
     let p=p.canonicalize()?; ensure!(p.parent()==Some(root),"outside root"); Ok(p)
 }
-#[derive(Deserialize)] struct Add { magnet:Option<String>, metainfo:Option<String>, folder:String, paused:bool, owner_id:Option<i64>, #[serde(default)] limits:SpeedLimits }
+#[derive(Deserialize)] struct Add { magnet:Option<String>, metainfo:Option<String>, url:Option<String>, folder:String, paused:bool, owner_id:Option<i64>, #[serde(default)] limits:SpeedLimits }
 async fn add(State(app):State<App>,h:HeaderMap,Json(b):Json<Add>)->ApiResult<Json<Value>>{
-    let u=authorize(&app,&h)?;let _gate=app.0.mutations.lock().await;let e=engine(&app).await?;
+    let u=authorize(&app,&h)?;
+    if [b.magnet.is_some(),b.metainfo.is_some(),b.url.is_some()].iter().filter(|&&v|v).count()!=1{return Err(invalid(()))}
+    // Do not fetch anything while the required-VPN engine is locked.
+    let e=engine(&app).await?;
+    let bytes=if let Some(raw)=b.url.as_deref(){
+        if u.role!="admin"||h.get(header::HOST).and_then(|v|v.to_str().ok())!=Some(app.0.host.as_str()){return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
+        let _slot=app.0.creation.try_lock().map_err(|_|ErrCode(StatusCode::CONFLICT,"creation_busy"))?;
+        Some(url_source::fetch(raw).await.map_err(invalid)?)
+    }else{b.metainfo.map(|s|STANDARD.decode(s)).transpose().map_err(invalid)?};
+    let _gate=app.0.mutations.lock().await;let u=authorize(&app,&h)?;
     let owner=if let Some(id)=b.owner_id{if u.role!="admin"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}let db=app.0.db.lock().map_err(internal)?;accounts::by_id(&db,id).map_err(internal)?.filter(|u|u.enabled).ok_or_else(||invalid(()))?}else{u.clone()};
     let root=if owner.role=="admin"{app.0.root.clone()}else{destination(&app.0.root,&format!("user-{}",owner.id)).map_err(invalid)?};
     let path=destination(&root,&b.folder).map_err(invalid)?;
     let before:std::collections::HashSet<_>=e.list().into_iter().map(|t|t.hash).collect();
-    let bytes=b.metainfo.map(|s|STANDARD.decode(s)).transpose().map_err(invalid)?;
     b.limits.config().map_err(invalid)?;let id=e.add(b.magnet,bytes,path,b.paused,b.limits).await.map_err(invalid)?;
     let t=e.list().into_iter().find(|t|t.id==id).ok_or_else(||internal(()))?;
     if before.contains(&t.hash){allowed_torrent(&app,&h,&e,id)?;}else{let db=app.0.db.lock().map_err(internal)?;accounts::claim(&db,&t.hash,owner.id).map_err(internal)?;}
