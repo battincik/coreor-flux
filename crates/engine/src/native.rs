@@ -5,8 +5,9 @@ use rlibtorrent::{Session,SettingsPack,settings,AddTorrentParams,TorrentHandle,T
 use rusqlite::{Connection,params};
 use serde_json::{Value,json};
 use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::Mutex,time::{Instant,Duration}};
-struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
+struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,hashes:HashMap<usize,String>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
 pub struct Engine{session:Session,root:PathBuf,network:NetworkOptions,store:Mutex<Store>,started:Instant,limits:Mutex<SpeedLimits>}
+fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn rates(l:SpeedLimits)->Result<(i32,i32)>{
     l.config()?;Ok((i32::try_from(l.download_kib as u64*1024).context("native limit exceeds signed range")?,i32::try_from(l.upload_kib as u64*1024).context("native limit exceeds signed range")?))
 }
@@ -45,7 +46,7 @@ impl Engine{
         p.set_int(settings::ints::ALERT_MASK,i64::from(AlertCategory::ALL.bits()))?;
         configure_limits(&mut p,limits)?;
         let session=Session::new(&p)?;
-        let mut handles=HashMap::new();
+        let mut handles=HashMap::new();let mut hashes=HashMap::new();
         {
             let mut q=db.prepare("SELECT id,hash,magnet,meta,folder,paused,down,up,resume FROM transfers")?;
             let rows=q.query_map([],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,u32>(6)?,r.get::<_,u32>(7)?,r.get::<_,Option<Vec<u8>>>(8)?)))?;
@@ -54,12 +55,12 @@ impl Engine{
                 let folder=PathBuf::from(folder).canonicalize()?;
                 ensure!(folder.starts_with(&root),"stored download path is outside root");
                 let mut a=match resume{Some(b)=>AddTorrentParams::from_resume_data(&b)?,None=>source_params(magnet,meta)?};
-                ensure!(a.info_hash().to_hex()==hash,"resume hash mismatch");
+                let info=a.info_hash();let hash_matches=info.v1().is_some_and(|v|hex(&v)==hash)||info.v2().is_some_and(|v|hex(&v)==hash);ensure!(hash_matches,"resume hash mismatch");
                 configure(&mut a,&folder,paused,SpeedLimits{download_kib:down,upload_kib:up},network)?;
-                handles.insert(id,session.add_torrent(&a)?);
+                handles.insert(id,session.add_torrent(&a)?);hashes.insert(id,hash);
             }
         }
-        Ok(Self{session,root,network,store:Mutex::new(Store{db,handles,requested:HashSet::new(),last:Instant::now(),peers:HashMap::new()}),started:Instant::now(),limits:Mutex::new(limits)})
+        Ok(Self{session,root,network,store:Mutex::new(Store{db,handles,hashes,requested:HashSet::new(),last:Instant::now(),peers:HashMap::new()}),started:Instant::now(),limits:Mutex::new(limits)})
     }
     fn lock(&self)->Result<std::sync::MutexGuard<'_,Store>>{self.store.lock().map_err(|_|anyhow::anyhow!("native engine lock poisoned"))}
     fn drain(&self,s:&mut Store)->Result<()>{
@@ -86,7 +87,7 @@ impl Engine{
     pub fn list(&self)->Vec<Torrent>{
         let Ok(s)=self.lock()else{return vec![]};
         s.handles.iter().filter_map(|(id,h)|{
-            let t=h.status().ok()?;let hash=h.info_hash().ok()?.to_hex();let paused=t.flags.contains(TorrentFlags::PAUSED);
+            let t=h.status().ok()?;let hash=s.hashes.get(id)?.clone();let paused=t.flags.contains(TorrentFlags::PAUSED);
             let state=if t.error_code!=0{"error"}else if paused{"paused"}else if !t.has_metadata||format!("{:?}",t.state).starts_with("Checking"){"initializing"}else{"live"};
             let remaining=(t.total_wanted-t.total_wanted_done).max(0);
             let eta=if t.download_payload_rate>0{Some((remaining/t.download_payload_rate as i64) as u64)}else{None};
@@ -100,14 +101,14 @@ impl Engine{
     }
     pub async fn add(&self,magnet:Option<String>,bytes:Option<Vec<u8>>,folder:PathBuf,paused:bool,limits:SpeedLimits)->Result<usize>{
         ensure!(folder.canonicalize()?.starts_with(&self.root),"outside download root");
-        let mut a=source_params(magnet.clone(),bytes.clone())?;let hash=a.info_hash().to_hex();configure(&mut a,&folder,paused,limits,self.network)?;
+        let mut a=source_params(magnet.clone(),bytes.clone())?;let info=a.info_hash();let hash=info.to_hex();configure(&mut a,&folder,paused,limits,self.network)?;
         let mut s=self.lock()?;
-        if let Some((id,_))=s.handles.iter().find(|(_,h)|h.info_hash().is_ok_and(|x|x.to_hex()==hash)){return Ok(*id)}
+        if let Some((id,_))=s.handles.iter().find(|(_,h)|h.info_hash().is_ok_and(|x|info.v1().is_some()&&x.v1()==info.v1()||info.v2().is_some()&&x.v2()==info.v2())){return Ok(*id)}
         let h=self.session.add_torrent(&a)?;
         if let Err(e)=s.db.execute("INSERT INTO transfers(hash,magnet,meta,folder,paused,down,up) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![hash,magnet,bytes,folder.to_str().context("invalid folder")?,paused,limits.download_kib,limits.upload_kib]){
             let _=self.session.remove_torrent(&h,RemoveFlags::NONE);return Err(e.into())
         }
-        let id=usize::try_from(s.db.last_insert_rowid())?;s.handles.insert(id,h);Ok(id)
+        let id=usize::try_from(s.db.last_insert_rowid())?;s.handles.insert(id,h);s.hashes.insert(id,hash);Ok(id)
     }
     pub async fn pause(&self,id:usize,paused:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if paused{h.pause()?;}else{h.resume()?;}s.db.execute("UPDATE transfers SET paused=?1 WHERE id=?2",params![paused,id])?;Ok(())}
     pub async fn select(&self,id:usize,ids:Vec<usize>)->Result<()>{
@@ -116,7 +117,7 @@ impl Engine{
     }
     pub fn details(&self,id:usize)->Result<Value>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let Some(info)=h.torrent_info()?else{return Ok(json!({"files":null}))};let p=h.file_priorities()?;
-        Ok(json!({"files":info.files().into_iter().enumerate().map(|(i,f)|json!({"name":f.path,"length":f.size,"included":p.get(i).copied().unwrap_or(4)>0,"priority":p.get(i).copied()})).collect::<Vec<_>>(),"trackers":h.trackers()?.into_iter().map(|t|json!({"url":t.url,"tier":t.tier})).collect::<Vec<_>>()}))
+        Ok(json!({"limits":{"download_kib":h.download_limit()?.max(0)/1024,"upload_kib":h.upload_limit()?.max(0)/1024},"files":info.files().into_iter().enumerate().map(|(i,f)|json!({"name":f.path,"length":f.size,"included":p.get(i).copied().unwrap_or(4)>0,"priority":p.get(i).copied()})).collect::<Vec<_>>(),"trackers":h.trackers()?.into_iter().map(|t|json!({"url":t.url,"tier":t.tier})).collect::<Vec<_>>()}))
     }
     pub fn peers(&self,id:usize)->Result<Value>{
         let mut s=self.lock()?;self.drain(&mut s)?;s.peers.remove(&id);s.handles.get(&id).context("torrent not found")?.post_peer_info()?;
@@ -128,6 +129,6 @@ impl Engine{
     pub fn sequential(&self,id:usize,enabled:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if enabled{h.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}else{h.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}Ok(())}
     pub fn recheck(&self,id:usize)->Result<()>{let s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_recheck()?;Ok(())}
     pub fn trackers(&self,id:usize,items:Vec<(String,u8)>)->Result<()>{ensure!(!self.network.disable_trackers,"trackers disabled");let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.replace_trackers(&items.into_iter().map(|(url,tier)|Tracker{url,tier}).collect::<Vec<_>>())?;Ok(())}
-    pub async fn forget(&self,id:usize)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;self.session.remove_torrent(h,RemoveFlags::NONE)?;s.db.execute("DELETE FROM transfers WHERE id=?1",[id])?;s.handles.remove(&id);s.requested.remove(&id);s.peers.remove(&id);Ok(())}
+    pub async fn forget(&self,id:usize)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;self.session.remove_torrent(h,RemoveFlags::NONE)?;s.db.execute("DELETE FROM transfers WHERE id=?1",[id])?;s.handles.remove(&id);s.hashes.remove(&id);s.requested.remove(&id);s.peers.remove(&id);Ok(())}
     pub async fn stop(&self){if let Ok(mut s)=self.lock(){let _=self.drain(&mut s);let _=self.request_saves(&mut s);let deadline=Instant::now()+Duration::from_secs(8);while !s.requested.is_empty()&&Instant::now()<deadline{self.session.wait_for_alert(Duration::from_millis(100));if self.drain(&mut s).is_err(){break}}}}
 }

@@ -23,9 +23,10 @@ pub struct SpeedLimits {
     pub upload_kib: u32,
 }
 impl SpeedLimits {
+    pub const MAX_KIB:u32=if cfg!(feature="native-engine"){2_097_151}else{4_194_303};
     pub fn config(self) -> Result<LimitsConfig> {
         fn rate(kib:u32)->Result<Option<NonZeroU32>> {
-            ensure!(kib==0 || (64..=4_194_303).contains(&kib), "rate outside supported range");
+            ensure!(kib==0 || (64..=SpeedLimits::MAX_KIB).contains(&kib), "rate outside supported range");
             Ok(NonZeroU32::new(kib*1024))
         }
         Ok(LimitsConfig{download_bps:rate(self.download_kib)?,upload_bps:rate(self.upload_kib)?})
@@ -116,7 +117,7 @@ impl Engine {
 #[cfg(test)] mod speed_tests {
     use super::*;
     #[test] fn units_and_unlimited() {let c=SpeedLimits{download_kib:1024,upload_kib:0}.config().unwrap();assert_eq!(c.download_bps.unwrap().get(),1_048_576);assert_eq!(c.upload_bps,None);}
-    #[test] fn boundaries() {for n in [1,63,4_194_304,u32::MAX]{assert!(SpeedLimits{download_kib:n,upload_kib:0}.config().is_err());}for n in [64,4_194_303]{assert!(SpeedLimits{download_kib:n,upload_kib:n}.config().is_ok());}}
+    #[test] fn boundaries() {for n in [1,63,SpeedLimits::MAX_KIB+1,u32::MAX]{assert!(SpeedLimits{download_kib:n,upload_kib:0}.config().is_err());}for n in [64,SpeedLimits::MAX_KIB]{assert!(SpeedLimits{download_kib:n,upload_kib:n}.config().is_ok());}}
     #[test] fn rejects_partial_config(){assert!(serde_json::from_str::<SpeedLimits>("{\"download_kib\":0}").is_err());}
 }
 

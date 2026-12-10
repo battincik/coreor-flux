@@ -26,3 +26,5 @@ Native engine is now a real opt-in compile-time daemon backend (`--features nati
 Native build now exposes live per-torrent rate editing, file priorities, sequential toggle, force recheck and tracker replacement through an admin-only endpoint and backend-specific UI. These are absent from the librqbit build instead of presenting unsupported controls. Tests/build pending.
 
 Phase 3 files/media: capability-scoped directory listing, no-follow path traversal, directory creation for write roles, authenticated streaming with single HTTP Range support, safe inline MIME allowlist, scoped HttpOnly cookie for browser media/download requests. No transcode or file delete/rename yet. New unit tests cover ranges and symlink/path boundaries; integration tests pending.
+
+Fixed native signed-rate bounds before configuration persists, stable source hash identity across hybrid metadata resolution, native lifetime seed ratio and current per-torrent rate display. Extended real daemon tests for Range, directory traversal, operator isolation, role denials, directory creation and revoked sessions. Latest CI pending.

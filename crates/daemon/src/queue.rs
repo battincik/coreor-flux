@@ -54,7 +54,7 @@ impl SeedClock{
 pub fn seed_limit_reached(t:&Torrent,e:&Entry,s:QueueSettings)->bool{
     if t.stats["finished"]!=true{return false}
     let bytes=t.stats["progress_bytes"].as_u64().unwrap_or(0) as u128;
-    let uploaded=t.stats["uploaded_bytes"].as_u64().unwrap_or(0) as u128;
+    let uploaded=t.stats["lifetime_upload"].as_u64().or_else(||t.stats["uploaded_bytes"].as_u64()).unwrap_or(0) as u128;
     (s.seed_minutes>0&&e.seed_ms>=i64::from(s.seed_minutes)*60_000)||
     (s.seed_ratio_milli>0&&bytes>0&&uploaded*1000>=bytes*u128::from(s.seed_ratio_milli))
 }
