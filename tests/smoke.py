@@ -39,6 +39,10 @@ class Smoke(unittest.TestCase):
                     status,body=req("/login",{"password":password}); self.assertEqual(status,200); token=body["token"]
                     self.assertEqual(req("/torrents",token=token)[0],503)
                     self.assertEqual(req("/history",token=token),(200,{"history":[]}))
+                    self.assertEqual(req("/me",token=token)[1]["role"],"admin")
+                    status,created=req("/users",{"username":"alice","password":"another-password-123","role":"operator"},token)
+                    self.assertEqual(status,200);uid=created["id"]
+                    self.assertEqual(req("/users",token=token)[1]["users"][1]["username"],"alice")
                     self.assertEqual(req("/settings/speed")[0],401)
                     self.assertEqual(req("/settings/speed",token=token),(200,{"download_kib":0,"upload_kib":0}))
                     self.assertEqual(req("/settings/speed",{"download_kib":63,"upload_kib":0},token)[0],400)
@@ -67,7 +71,10 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(status,200)
                     import base64
                     self.assertIn(bytes.fromhex("aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"),base64.b64decode(result["metainfo"]))
-                    self.assertEqual(req("/logout",{},token)[0],204)
+                    sessions=req("/sessions",token=token)[1]["sessions"]
+                    self.assertEqual(len(sessions),1);self.assertTrue(sessions[0]["current"])
+                    self.assertEqual(req("/users/"+str(uid)+"/disable",{},token)[0],204)
+                    self.assertEqual(req("/sessions/revoke",{"id":sessions[0]["id"]},token)[0],204)
                     self.assertEqual(req("/history",token=token)[0],401)
                 finally:
                     p.terminate(); p.wait(timeout=10)
