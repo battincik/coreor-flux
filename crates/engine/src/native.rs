@@ -20,8 +20,8 @@ fn configure(p:&mut AddTorrentParams,folder:&Path,paused:bool,l:SpeedLimits,n:Ne
     p.set_flags(flags);
     if n.disable_trackers{
         // Resume and metainfo may contain tracker URLs; do not silently enable them.
+        ensure!(p.trackers().is_empty(),"tracker-bearing source is forbidden with --disable-trackers");
         p.set_flags(p.flags()|TorrentFlags::OVERRIDE_TRACKERS);
-        p.set_trackers(&[])?;
     }
     let(d,u)=rates(l)?;p.set_limits(u,d,n.peer_limit.map(|v|v as i32).unwrap_or(-1),-1);
     Ok(())

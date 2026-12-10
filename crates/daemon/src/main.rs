@@ -286,6 +286,30 @@ async fn create_metainfo(State(app):State<App>,h:HeaderMap,Json(body):Json<Creat
 async fn peers(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{
     let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;Ok(Json(e.peers(id).map_err(invalid)?))
 }
+#[cfg(feature="native-engine")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeControls{limits:Option<SpeedLimits>,priorities:Option<Vec<u8>>,sequential:Option<bool>,recheck:Option<bool>,trackers:Option<Vec<NativeTracker>>}
+#[cfg(feature="native-engine")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTracker{url:String,tier:u8}
+#[cfg(feature="native-engine")]
+async fn native_controls(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<NativeControls>)->ApiResult<StatusCode>{
+    require_admin(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;
+    // Each request is one operation, avoiding ambiguous partial success.
+    if [b.limits.is_some(),b.priorities.is_some(),b.sequential.is_some(),b.recheck.is_some(),b.trackers.is_some()].iter().filter(|&&x|x).count()!=1{return Err(invalid(()))}
+    if let Some(l)=b.limits{e.change_rates(id,l).map_err(invalid)?;}
+    if let Some(p)=b.priorities{e.priorities(id,p).map_err(invalid)?;}
+    if let Some(s)=b.sequential{e.sequential(id,s).map_err(invalid)?;}
+    if let Some(r)=b.recheck{if !r{return Err(invalid(()))}e.recheck(id).map_err(invalid)?;}
+    if let Some(items)=b.trackers{
+        if items.len()>64{return Err(invalid(()))}
+        for item in &items{let u=url::Url::parse(&item.url).map_err(invalid)?;if item.url.len()>2048||!matches!(u.scheme(),"http"|"https"|"udp")||u.host().is_none()||!u.username().is_empty()||u.password().is_some()||u.fragment().is_some(){return Err(invalid(()))}}
+        e.trackers(id,items.into_iter().map(|t|(t.url,t.tier)).collect()).map_err(invalid)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn get_queue(State(app):State<App>,h:HeaderMap)->ApiResult<Json<queue::QueueSettings>>{
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(queue::settings(&db).map_err(internal)?))
 }
@@ -350,7 +374,9 @@ async fn main()->Result<()> {
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/me",get(me)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=Router::new();
+    #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
+    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
     if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}
