@@ -131,7 +131,7 @@ async fn select(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):J
 async fn label(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<catalog::Labels>)->ApiResult<StatusCode>{
     authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let l=b.normalized().ok_or_else(||invalid(()))?;
     let t=engine(&app).await?.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;
-    catalog::save_labels(&app.0.db.lock().map_err(internal)?,&t.hash,&l).map_err(internal)?;Ok(StatusCode::NO_CONTENT)
+    let db=app.0.db.lock().map_err(internal)?;catalog::save_labels(&db,&t.hash,&l).map_err(internal)?;Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct Forget{keep_history:bool}
 async fn forget(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Forget>)->ApiResult<StatusCode>{
@@ -140,12 +140,12 @@ async fn forget(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):J
     let hash=t.hash.clone();let snapshot=serde_json::to_value(t).map_err(internal)?;
     // Record only after successful engine removal. Disk files are never deleted here.
     e.forget(id).await.map_err(invalid)?;
-    if b.keep_history{catalog::archive(&app.0.db.lock().map_err(internal)?,&hash,&snapshot).map_err(internal)?;}
+    if b.keep_history{let db=app.0.db.lock().map_err(internal)?;catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct HistoryQuery{before:Option<i64>}
 async fn history(State(app):State<App>,h:HeaderMap,Query(q):Query<HistoryQuery>)->ApiResult<Json<Value>>{
-    authorize(&app,&h)?;let rows=catalog::history(&app.0.db.lock().map_err(internal)?,q.before.unwrap_or(i64::MAX)).map_err(internal)?;Ok(Json(json!({"history":rows})))
+    authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;let rows=catalog::history(&db,q.before.unwrap_or(i64::MAX)).map_err(internal)?;Ok(Json(json!({"history":rows})))
 }
 async fn clear_history(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{authorize(&app,&h)?;app.0.db.lock().map_err(internal)?.execute("DELETE FROM history",[]).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
 #[tokio::main]
