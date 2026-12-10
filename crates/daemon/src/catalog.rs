@@ -3,7 +3,10 @@ use serde::{Serialize, Deserialize};
 use serde_json::Value;
 
 pub fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("../migrations/002_catalog.sql"))
+    db.execute_batch(include_str!("../migrations/002_catalog.sql"))?;
+    let has_event={let mut q=db.prepare("PRAGMA table_info(history)")?;let cols=q.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;cols.iter().any(|c|c=="event")};
+    if !has_event{db.execute_batch("ALTER TABLE history ADD COLUMN event TEXT NOT NULL DEFAULT 'removed';")?;}
+    db.execute_batch("CREATE TABLE IF NOT EXISTS completion_markers(hash TEXT PRIMARY KEY);")
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Labels { pub category: String, pub tags: Vec<String> }
@@ -27,9 +30,11 @@ pub fn save_labels(db:&Connection,hash:&str,l:&Labels)->rusqlite::Result<()> {
 pub fn archive(db:&Connection,hash:&str,snapshot:&Value)->rusqlite::Result<()> {
     db.execute("INSERT INTO history(hash,snapshot,removed_at) VALUES(?1,?2,unixepoch())",params![hash,snapshot.to_string()])?; Ok(())
 }
+pub fn forget_completion_marker(db:&Connection,hash:&str)->rusqlite::Result<()>{db.execute("DELETE FROM completion_markers WHERE hash=?1",[hash])?;Ok(())}
+pub fn record_completions(db:&Connection,rows:&[flux_engine::Torrent])->rusqlite::Result<()>{let tx=db.unchecked_transaction()?;for t in rows.iter().filter(|t|t.stats["finished"]==true){if tx.execute("INSERT OR IGNORE INTO completion_markers VALUES(?1)",[&t.hash])?==1{let snapshot=serde_json::to_value(t).map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;tx.execute("INSERT INTO history(hash,snapshot,removed_at,event) VALUES(?1,?2,unixepoch(),'completed')",params![t.hash,snapshot.to_string()])?;}}tx.commit()}
 pub fn history(db:&Connection,before:i64)->rusqlite::Result<Vec<Value>> {
-    let mut q=db.prepare("SELECT id,hash,snapshot,removed_at FROM history WHERE id < ?1 ORDER BY id DESC LIMIT 100")?;
-    q.query_map([before],|r|{let s:String=r.get(2)?;let snapshot:Value=serde_json::from_str(&s).map_err(|e|rusqlite::Error::FromSqlConversionFailure(2,rusqlite::types::Type::Text,Box::new(e)))?;Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"hash":r.get::<_,String>(1)?,"snapshot":snapshot,"removed_at":r.get::<_,i64>(3)?}))})?.collect()
+    let mut q=db.prepare("SELECT id,hash,snapshot,removed_at,event FROM history WHERE id < ?1 ORDER BY id DESC LIMIT 100")?;
+    q.query_map([before],|r|{let s:String=r.get(2)?;let snapshot:Value=serde_json::from_str(&s).map_err(|e|rusqlite::Error::FromSqlConversionFailure(2,rusqlite::types::Type::Text,Box::new(e)))?;Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"hash":r.get::<_,String>(1)?,"snapshot":snapshot,"removed_at":r.get::<_,i64>(3)?,"event":r.get::<_,String>(4)?}))})?.collect()
 }
 #[cfg(test)]
 mod tests {

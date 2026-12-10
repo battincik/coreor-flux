@@ -140,6 +140,10 @@ class Smoke(unittest.TestCase):
                     for url in ("http://example.org/file.torrent","https://127.0.0.1/file.torrent","https://[::1]/file.torrent"):
                         self.assertEqual(req("/torrents",{"url":url,"folder":"","paused":True},token)[0],400)
                     if req("/status")[1]["engine"]=="libtorrent":
+                        status,perf=req("/settings/performance",token=token);self.assertEqual(status,200)
+                        self.assertEqual(req("/settings/performance",{**perf,"disk_queue_mib":0},token)[0],400)
+                        perf["disk_queue_mib"]=32
+                        self.assertEqual(req("/settings/performance",perf,token),(200,perf))
                         for fmt in ("v2","hybrid"):
                             (root/"downloads"/f"{fmt}.bin").write_bytes(("fixture-"+fmt).encode())
                             status,result=req("/metainfo/create",{"source":f"{fmt}.bin","trackers":[],"piece_length":16384,"format":fmt,"private":True},token)

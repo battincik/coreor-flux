@@ -3,7 +3,7 @@ use anyhow::{Context,Result,ensure};
 use std::{net::{IpAddr,Ipv4Addr,SocketAddr},time::Duration};
 use url::{Url,Host};
 const MAX:usize=4*1024*1024;
-fn permitted(ip:Ipv4Addr)->bool{
+pub(super) fn permitted(ip:Ipv4Addr)->bool{
     let [a,b,c,_]=ip.octets();
     !matches!(a,0|10|127|224..=255)&&!(a==100&&(64..=127).contains(&b))&&!(a==169&&b==254)&&!(a==172&&(16..=31).contains(&b))&&!(a==192&&(b==168||b==0||b==88&&c==99))&&!(a==198&&(b==18||b==19||b==51&&c==100))&&!(a==203&&b==0&&c==113)
 }

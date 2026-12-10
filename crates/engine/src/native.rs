@@ -37,7 +37,25 @@ fn source_params(magnet:Option<String>,bytes:Option<Vec<u8>>)->Result<AddTorrent
         _=>anyhow::bail!("exactly one source required"),
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceSettings{pub disk_queue_mib:u32,pub aio_threads:u32,pub hashing_threads:u32,pub file_pool_size:u32,pub connections_limit:u32}
+impl Default for PerformanceSettings{fn default()->Self{Self{disk_queue_mib:64,aio_threads:2,hashing_threads:2,file_pool_size:100,connections_limit:200}}}
+impl PerformanceSettings{
+    pub fn validate(self)->Result<()>{ensure!((4..=256).contains(&self.disk_queue_mib)&&(1..=16).contains(&self.aio_threads)&&(1..=16).contains(&self.hashing_threads)&&(16..=2048).contains(&self.file_pool_size)&&(20..=5000).contains(&self.connections_limit),"invalid native tuning");Ok(())}
+}
 impl Engine{
+    pub fn performance(&self,s:PerformanceSettings)->Result<()>{
+        s.validate()?;let mut p=SettingsPack::new();p.clear();
+        for(k,v)in [(settings::ints::MAX_QUEUED_DISK_BYTES,i64::from(s.disk_queue_mib)*1048576),(settings::ints::AIO_THREADS,i64::from(s.aio_threads)),(settings::ints::HASHING_THREADS,i64::from(s.hashing_threads)),(settings::ints::FILE_POOL_SIZE,i64::from(s.file_pool_size)),(settings::ints::CONNECTIONS_LIMIT,i64::from(s.connections_limit))]{p.set_int(k,v)?;}
+        Ok(self.session.apply_settings(&p)?)
+    }
+    pub fn reannounce(&self,id:usize)->Result<()>{ensure!(!self.network.disable_trackers,"trackers disabled");let s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_reannounce(0,-1)?;Ok(())}
+    pub fn connect_manual_peer(&self,id:usize,address:std::net::SocketAddr)->Result<()>{
+        let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;
+        let info=h.torrent_info()?.context("metadata unavailable")?;ensure!(!info.is_private(),"manual peers forbidden on private torrents");
+        h.connect_peer(&address.ip().to_string(),address.port(),0,0)?;Ok(())
+    }
     pub async fn open(root:PathBuf,state:PathBuf,limits:SpeedLimits,network:NetworkOptions)->Result<Self>{
         std::fs::create_dir_all(&state)?;
         let db=Connection::open(state.join("native.sqlite"))?;

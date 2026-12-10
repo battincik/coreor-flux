@@ -185,6 +185,7 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
         accounts::create(&tx,"admin",&hash,"admin").map_err(internal)?;
         tx.commit().map_err(internal)?;
     }
+    #[cfg(feature="native-engine")] if let Some(ref e)=new_engine{let db=app.0.db.lock().map_err(internal)?;e.performance(read_performance(&db).map_err(internal)?).map_err(internal)?;}
     *app.0.engine.lock().await=new_engine;
     *app.0.bootstrap.lock().map_err(internal)?=None;
     Ok(Json(json!({"initialized":true})))
@@ -326,7 +327,7 @@ async fn forget(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):J
     let hash=t.hash.clone();let snapshot=serde_json::to_value(t).map_err(internal)?;
     // Record only after successful engine removal. Disk files are never deleted here.
     e.forget(id).await.map_err(invalid)?;
-    {let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&hash).map_err(internal)?;accounts::remove_owner(&db,&hash).map_err(internal)?;if b.keep_history{catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}}
+    {let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&hash).map_err(internal)?;accounts::remove_owner(&db,&hash).map_err(internal)?;catalog::forget_completion_marker(&db,&hash).map_err(internal)?;if b.keep_history{catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}}
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct HistoryQuery{before:Option<i64>}
@@ -390,7 +391,7 @@ async fn peers(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResul
 #[cfg(feature="native-engine")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NativeControls{limits:Option<SpeedLimits>,priorities:Option<Vec<u8>>,sequential:Option<bool>,recheck:Option<bool>,trackers:Option<Vec<NativeTracker>>}
+struct NativeControls{limits:Option<SpeedLimits>,priorities:Option<Vec<u8>>,sequential:Option<bool>,recheck:Option<bool>,trackers:Option<Vec<NativeTracker>>,reannounce:Option<bool>,peer:Option<String>}
 #[cfg(feature="native-engine")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -399,17 +400,32 @@ struct NativeTracker{url:String,tier:u8}
 async fn native_controls(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<NativeControls>)->ApiResult<StatusCode>{
     require_admin(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;
     // Each request is one operation, avoiding ambiguous partial success.
-    if [b.limits.is_some(),b.priorities.is_some(),b.sequential.is_some(),b.recheck.is_some(),b.trackers.is_some()].iter().filter(|&&x|x).count()!=1{return Err(invalid(()))}
+    if [b.limits.is_some(),b.priorities.is_some(),b.sequential.is_some(),b.recheck.is_some(),b.trackers.is_some(),b.reannounce.is_some(),b.peer.is_some()].iter().filter(|&&x|x).count()!=1{return Err(invalid(()))}
     if let Some(l)=b.limits{e.change_rates(id,l).map_err(invalid)?;}
     if let Some(p)=b.priorities{e.priorities(id,p).map_err(invalid)?;}
     if let Some(s)=b.sequential{e.sequential(id,s).map_err(invalid)?;}
     if let Some(r)=b.recheck{if !r{return Err(invalid(()))}e.recheck(id).map_err(invalid)?;}
+    if let Some(v)=b.reannounce{if !v{return Err(invalid(()))}e.reannounce(id).map_err(invalid)?;}
+    if let Some(raw)=b.peer{if h.get(header::HOST).and_then(|v|v.to_str().ok())!=Some(app.0.host.as_str()){return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}let a:std::net::SocketAddr=raw.parse().map_err(invalid)?;if a.port()==0||!matches!(a.ip(),std::net::IpAddr::V4(ip) if url_source::permitted(ip)){return Err(invalid(()))}e.connect_manual_peer(id,a).map_err(invalid)?;}
     if let Some(items)=b.trackers{
         if items.len()>64{return Err(invalid(()))}
         for item in &items{let u=url::Url::parse(&item.url).map_err(invalid)?;if item.url.len()>2048||!matches!(u.scheme(),"http"|"https"|"udp")||u.host().is_none()||!u.username().is_empty()||u.password().is_some()||u.fragment().is_some(){return Err(invalid(()))}}
         e.trackers(id,items.into_iter().map(|t|(t.url,t.tier)).collect()).map_err(invalid)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+#[cfg(feature="native-engine")]
+fn read_performance(db:&Connection)->Result<flux_engine::PerformanceSettings>{
+    let s:flux_engine::PerformanceSettings=match get_setting(db,"native_performance")?{Some(v)=>serde_json::from_str(&v)?,None=>Default::default()};s.validate()?;Ok(s)
+}
+#[cfg(feature="native-engine")]
+async fn get_performance(State(app):State<App>,h:HeaderMap)->ApiResult<Json<flux_engine::PerformanceSettings>>{require_admin(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(read_performance(&db).map_err(internal)?))}
+#[cfg(feature="native-engine")]
+async fn set_performance(State(app):State<App>,h:HeaderMap,Json(s):Json<flux_engine::PerformanceSettings>)->ApiResult<Json<flux_engine::PerformanceSettings>>{
+    require_admin(&app,&h)?;s.validate().map_err(invalid)?;let _g=app.0.mutations.lock().await;let e=app.0.engine.lock().await.clone();let db=app.0.db.lock().map_err(internal)?;let old=read_performance(&db).map_err(internal)?;
+    if let Some(ref e)=e{e.performance(s).map_err(invalid)?;}
+    if let Err(err)=db.execute("INSERT INTO settings(key,value) VALUES('native_performance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&s).map_err(internal)?]){if let Some(e)=e{let _=e.performance(old);}return Err(internal(err))}
+    Ok(Json(s))
 }
 async fn get_queue(State(app):State<App>,h:HeaderMap)->ApiResult<Json<queue::QueueSettings>>{
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(queue::settings(&db).map_err(internal)?))
@@ -431,6 +447,7 @@ async fn queue_tick(app:&App,clock:&mut queue::SeedClock)->anyhow::Result<()>{
         let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;
         let q=queue::entries(&db)?;let s=queue::settings(&db)?;let limits=effective_limits(&db)?;
         clock.sample(&db,&rows,&q)?;
+        catalog::record_completions(&db,&rows)?;
         (queue::entries(&db)?,s,limits)
     };
     e.set_limits(limits)?;
@@ -476,10 +493,11 @@ async fn main()->Result<()> {
     let ffmpeg=a.ffmpeg.map(|p|p.canonicalize()).transpose()?;if let Some(ref p)=ffmpeg{ensure!(p.is_file(),"invalid FFmpeg executable");}
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
+    #[cfg(feature="native-engine")] if let Some(ref e)=e{e.performance(read_performance(&db)?)?;}
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,remote_enabled:std::sync::atomic::AtomicBool::new(remote_enabled),ffmpeg,transcodes:Arc::new(tokio::sync::Semaphore::new(2)),tailscale,cloudflared,tunnel:AsyncMutex::new(None),origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
     let routes=Router::new();
-    #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
+    #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls)).route("/api/settings/performance",get(get_performance).post(set_performance));
     let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/account/password",post(change_password)).route("/api/keys",get(api_keys::list).post(api_keys::create)).route("/api/keys/{id}/revoke",post(api_keys::revoke)).route("/api/security/events",get(security_events)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/remote/enabled",post(remote::enabled)).route("/api/remote/tunnel/start",post(remote::start)).route("/api/remote/tunnel/stop",post(remote::stop)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/files/mutate",post(files::mutate)).route("/api/media/position",get(files::position).post(files::save_position)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
