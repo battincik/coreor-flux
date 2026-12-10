@@ -6,4 +6,9 @@ license = "Apache-2.0"
 [build-dependencies]
 tauri-build = "2"
 [dependencies]
-tauri = "2"
+tauri = { version = "2", features = ["tray-icon"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+url = "2"
+
+[workspace]

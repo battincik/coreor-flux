@@ -32,6 +32,8 @@ struct Args {
     #[arg(long, default_value_t=0)] peer_port:u16,
     /// Explicit HTTPS origin for a local reverse proxy; setup stays local.
     #[arg(long)] remote_origin:Option<String>,
+    /// Managed desktop child: gracefully stop when its private stdin pipe closes.
+    #[arg(long)] shutdown_on_stdin_eof:bool,
     #[arg(long)] disable_dht:bool,
     #[arg(long)] disable_trackers:bool,
     #[arg(long)] enable_lsd:bool,
@@ -470,7 +472,16 @@ async fn main()->Result<()> {
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
     if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}
-    axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
+    let managed=a.shutdown_on_stdin_eof;
+    axum::serve(listener,routes).with_graceful_shutdown(async move{
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        if managed{std::thread::spawn(move||{let mut input=std::io::stdin().lock();let _=std::io::copy(&mut input,&mut std::io::sink());let _=tx.send(());});}
+        #[cfg(unix)]
+        let terminate=async{if let Ok(mut signal)=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){signal.recv().await;}else{std::future::pending::<()>().await;}};
+        #[cfg(not(unix))]
+        let terminate=std::future::pending::<()>();
+        tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = terminate=>{},_ = async {if managed{let _=rx.await;}else{std::future::pending::<()>().await;}}=>{}}
+    }).await?;
     queue_worker.abort();let _=queue_worker.await;
     if let Some(e)=app.0.engine.lock().await.as_ref(){e.stop().await;}
     drop(lock);Ok(())

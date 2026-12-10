@@ -34,3 +34,6 @@ Authenticated `/api/events` WebSocket uses subprotocols `flux.v1` and `auth.<ses
 
 ### Optional 2FA
 Open Account security after login, re-enter the password, add the displayed key to a TOTP authenticator (6 digits, SHA-1, 30 seconds), and confirm the code. Save the ten one-time recovery codes offline. Login accepts a current code or a recovery code when 2FA is enabled. Enrollment expires after ten minutes; enabling or disabling revokes other sessions. TOTP secrets are stored in the local data directory; protect it with OS permissions and disk encryption. Passkeys are not implemented yet.
+
+### Desktop development launcher
+Build `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml`. Run `coreor-flux-desktop --port 9091` to attach to a running local daemon. To launch one from the desktop use `--daemon /absolute/path/to/fluxd --data ./data --downloads ./downloads --web ./apps/web/dist`. Setup code stays in the launching console. Closing the window hides it in the tray; Exit closes a managed child through its private stdin pipe unless `--keep-daemon` is set. Existing independently started daemons are never stopped by the launcher. OS autostart, packaged installer and interactive tray testing are not yet verified.

@@ -1,1 +1,22 @@
-{"$schema":"https://schema.tauri.app/config/2","productName":"Coreor Flux","version":"0.1.0","identifier":"net.coreor.flux","build":{"frontendDist":"http://127.0.0.1:9091"},"app":{"windows":[{"title":"Coreor Flux","width":1200,"height":800,"minWidth":360,"minHeight":480}],"security":{"capabilities":[]}},"bundle":{"active":false}}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Coreor Flux",
+  "version": "0.1.0",
+  "identifier": "net.coreor.flux",
+  "build": {
+    "frontendDist": "http://127.0.0.1:9091"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}
