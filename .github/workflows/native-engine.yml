@@ -89,8 +89,11 @@ jobs:
         run: |
           set -euo pipefail
           certdir="$(mktemp -d)"
-          ns="flux-lsd"
-          cleanup(){ sudo ip netns del "$ns" 2>/dev/null || true; rm -rf "$certdir"; }
+          ns1="flux-lsd-a"
+          ns2="flux-lsd-b"
+          shared="$(mktemp -d)"
+          seed_pid=""
+          cleanup(){ if [ -n "$seed_pid" ]; then sudo kill "$seed_pid" 2>/dev/null || true; fi; sudo ip netns del "$ns1" 2>/dev/null || true; sudo ip netns del "$ns2" 2>/dev/null || true; sudo rm -rf "$shared"; rm -rf "$certdir"; }
           trap cleanup EXIT
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Flux-Test-CA -keyout "$certdir/ca.key" -out "$certdir/ca.pem"
           openssl req -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 -keyout "$certdir/server.key" -out "$certdir/server.csr"
@@ -99,13 +102,27 @@ jobs:
           SSL_CERT_FILE="$certdir/ca.pem" FLUX_TEST_TLS_CERT="$certdir/server.pem" FLUX_TEST_TLS_KEY="$certdir/server.key" cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities https_tracker_discovery -- --ignored --exact --nocapture
           binary="$(cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities --no-run --message-format=json | python3 -c 'import json,sys; print(next(x["executable"] for l in sys.stdin for x in [json.loads(l)] if x.get("executable") and x.get("target",{}).get("name")=="capabilities"))')"
           test -x "$binary"
-          sudo ip netns add "$ns"
-          sudo ip -n "$ns" link set lo up
-          sudo ip -n "$ns" link add flux0 type dummy
-          sudo ip -n "$ns" addr add 10.77.0.1/24 dev flux0
-          sudo ip -n "$ns" link set flux0 up multicast on
-          sudo ip -n "$ns" route add 239.192.152.143/32 dev flux0
-          sudo ip netns exec "$ns" env FLUX_LSD_BIND=10.77.0.1 "$binary" --ignored --exact lsd_fixture_discovery --nocapture
+          sudo ip netns add "$ns1"
+          sudo ip netns add "$ns2"
+          sudo ip link add fluxa type veth peer name fluxb
+          sudo ip link set fluxa netns "$ns1"
+          sudo ip link set fluxb netns "$ns2"
+          sudo ip -n "$ns1" link set lo up
+          sudo ip -n "$ns2" link set lo up
+          sudo ip -n "$ns1" addr add 10.77.0.1/24 dev fluxa
+          sudo ip -n "$ns2" addr add 10.77.0.2/24 dev fluxb
+          sudo ip -n "$ns1" link set fluxa up multicast on
+          sudo ip -n "$ns2" link set fluxb up multicast on
+          sudo ip -n "$ns1" route add 239.192.152.143/32 dev fluxa
+          sudo ip -n "$ns2" route add 239.192.152.143/32 dev fluxb
+          sudo ip netns exec "$ns1" env FLUX_LSD_BIND=10.77.0.1 FLUX_LSD_ROLE=seed FLUX_LSD_SHARED="$shared" "$binary" --ignored --exact lsd_fixture_discovery --nocapture > "$certdir/seed.log" 2>&1 &
+          seed_pid=$!
+          for i in {1..100}; do if sudo test -f "$shared/ready"; then break; fi; sleep .1; done
+          sudo test -f "$shared/ready" || { cat "$certdir/seed.log"; exit 1; }
+          sudo ip netns exec "$ns2" env FLUX_LSD_BIND=10.77.0.2 FLUX_LSD_ROLE=receive FLUX_LSD_SHARED="$shared" "$binary" --ignored --exact lsd_fixture_discovery --nocapture
+          wait "$seed_pid"
+          seed_pid=""
+          cat "$certdir/seed.log"
       - name: Compile and run native engine unit tests
         timeout-minutes: 5
         run: cargo test -p flux-engine --features native-engine --lib -- --nocapture

@@ -275,12 +275,15 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let worker=std::thread::spawn(move||->std::io::Result<()>{
         let start=Instant::now();
         let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,Err(_) if start.elapsed()<Duration::from_secs(45)=>std::thread::sleep(Duration::from_millis(20)),Err(e)=>return Err(e)}};
-        socket.set_read_timeout(Some(Duration::from_secs(10)))?;socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_nodelay(true)?;socket.set_read_timeout(Some(Duration::from_secs(10)))?;socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut handshake=[0u8;68];socket.read_exact(&mut handshake)?;
         assert_eq!(&handshake[28..48],hash.as_slice());assert_ne!(handshake[25]&0x10,0,"BEP 10 handshake missing");
         let mut response=handshake;response[20..28].fill(0);response[25]=0x10;response[48..68].copy_from_slice(b"-FX0100-PEXFIXTURE12");socket.write_all(&response)?;
+        // A well-formed bitfield keeps the connection relevant during extension negotiation.
+        // 25 pieces, first piece advertised only; the fixture never serves payload.
+        socket.write_all(&[0,0,0,5,5,0x80,0,0,0])?;
         fn extended(socket:&mut TcpStream,id:u8,entry:Entry)->std::io::Result<()>{
-            let bytes=entry.encode();socket.write_all(&((bytes.len()+2)as u32).to_be_bytes())?;socket.write_all(&[20,id])?;socket.write_all(&bytes)
+            let bytes=entry.encode();let mut frame=((bytes.len()+2)as u32).to_be_bytes().to_vec();frame.extend_from_slice(&[20,id]);frame.extend_from_slice(&bytes);socket.write_all(&frame)
         }
         extended(&mut socket,0,Entry::dict().with("m",Entry::dict().with("ut_pex",Entry::Int(1))).with("p",Entry::Int(i64::from(relay.port()))))?;
         let mut id=None;
@@ -302,36 +305,56 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let b=NativeEngine::new(&transport_settings(true,false,false)).unwrap();let h=b.add(&meta,&dst,false).unwrap();
     // The relay has no payload and only advertises the seeder through BEP 11.
     h.connect_peer("127.0.0.1",relay.port(),0,0).unwrap();
-    until(||h.status().is_ok_and(|s|s.is_finished));
+    let deadline=Instant::now()+Duration::from_secs(60);
+    while !h.status().is_ok_and(|s|s.is_finished){
+        assert!(Instant::now()<deadline,"PEX-only transfer timed out; extension sent={}, native status={:?}",sent.load(Ordering::Relaxed),h.status().map(|s|(s.num_peers,s.total_wanted_done,s.error_code)));
+        assert!(!worker.is_finished(),"PEX relay exited before transfer completion");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(sent.load(Ordering::Relaxed));b.flush(&h).unwrap();verify_bytes(&dst.join("pex.bin"),&payload);
     stop.store(true,Ordering::Relaxed);worker.join().unwrap().unwrap();
 }
 
 #[test]
-#[ignore="Run explicitly inside isolated Linux multicast namespace"]
+#[ignore="Run explicitly in two isolated Linux Ethernet namespaces"]
 fn lsd_fixture_discovery(){
     let address=std::env::var("FLUX_LSD_BIND").expect("isolated interface");
+    let role=std::env::var("FLUX_LSD_ROLE").expect("seed or receive");
+    let shared=std::path::PathBuf::from(std::env::var("FLUX_LSD_SHARED").expect("fixture directory"));
+    let port=if role=="seed"{49151}else{49152};
     let mut p=transport_settings(true,false,false);
-    p.set_str(settings::strings::LISTEN_INTERFACES,&format!("{address}:0")).unwrap();
+    p.set_str(settings::strings::LISTEN_INTERFACES,&format!("{address}:{port}")).unwrap();
     p.set_bool(settings::bools::ENABLE_LSD,true).unwrap();
-    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
-    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
-    let payload=bytes();let file=src.join("lsd.bin");std::fs::write(&file,&payload).unwrap();
-    let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
-    let info=inspect(&meta).unwrap();let hash:String=info.info_hash().v1().unwrap().as_ref().iter().map(|b|format!("{b:02x}")).collect();
-    let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);
-    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
-    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
-    let sock=std::net::UdpSocket::bind(format!("{address}:0")).unwrap();sock.set_multicast_loop_v4(true).unwrap();sock.set_multicast_ttl_v4(1).unwrap();
-    let announce=format!("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: {}\r\nInfohash: {hash}\r\ncookie: 12345678\r\n\r\n",a.port());
-    let start=Instant::now();while !h.status().is_ok_and(|s|s.is_finished){
-        assert!(start.elapsed()<Duration::from_secs(60),"LSD-only transfer timed out");
-        sock.send_to(announce.as_bytes(),"239.192.152.143:6771").unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+    let payload=bytes();
+    let e=NativeEngine::new(&p).unwrap();until(||e.port()==port);
+    if role=="seed"{
+        let src=shared.join("seed");std::fs::create_dir(&src).unwrap();
+        let file=src.join("lsd.bin");std::fs::write(&file,&payload).unwrap();
+        let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
+        let info=inspect(&meta).unwrap();let hash:String=info.info_hash().v1().unwrap().as_ref().iter().map(|b|format!("{b:02x}")).collect();
+        let seed=e.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+        std::fs::write(shared.join("fixture.torrent"),meta).unwrap();std::fs::write(shared.join("ready"),b"ready").unwrap();
+        let sock=std::net::UdpSocket::bind(format!("{address}:0")).unwrap();sock.set_multicast_ttl_v4(1).unwrap();
+        let announce=format!("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: {port}\r\nInfohash: {hash}\r\ncookie: 12345678\r\n\r\n");
+        let start=Instant::now();while !shared.join("done").exists(){
+            assert!(start.elapsed()<Duration::from_secs(75),"receiver did not complete");
+            sock.send_to(announce.as_bytes(),"239.192.152.143:6771").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }else{
+        assert_eq!(role,"receive");
+        let dst=shared.join("dest");std::fs::create_dir(&dst).unwrap();
+        let meta=std::fs::read(shared.join("fixture.torrent")).unwrap();
+        let h=e.add(&meta,&dst,false).unwrap();
+        // No direct peer or tracker; the other network namespace advertises via BEP 14.
+        let deadline=Instant::now()+Duration::from_secs(60);
+        while !h.status().is_ok_and(|s|s.is_finished){
+            assert!(Instant::now()<deadline,"LSD-only transfer timed out: {:?}",h.status().map(|s|(s.num_peers,s.total_wanted_done,s.error_code)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        e.flush(&h).unwrap();verify_bytes(&dst.join("lsd.bin"),&payload);std::fs::write(shared.join("done"),b"done").unwrap();
     }
-    b.flush(&h).unwrap();verify_bytes(&dst.join("lsd.bin"),&payload);
 }
-
 #[test]
 #[ignore="Run explicitly with a generated trusted test CA and HTTPS tracker"]
 fn https_tracker_discovery(){
