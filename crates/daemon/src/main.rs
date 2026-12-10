@@ -1,5 +1,6 @@
 mod catalog;
 mod queue;
+mod schedule;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -43,6 +44,22 @@ fn read_limits(db:&Connection)->Result<SpeedLimits>{
     let limits:SpeedLimits=match get_setting(db,"speed_limits")?{Some(v)=>serde_json::from_str(&v)?,None=>SpeedLimits::default()};
     limits.config()?;Ok(limits)
 }
+fn read_schedule(db:&Connection)->Result<schedule::SpeedSchedule>{
+    let s:schedule::SpeedSchedule=match get_setting(db,"speed_schedule")?{Some(v)=>serde_json::from_str(&v)?,None=>Default::default()};
+    s.validate()?;Ok(s)
+}
+fn effective_limits(db:&Connection)->Result<SpeedLimits>{Ok(read_schedule(db)?.effective(read_limits(db)?))}
+async fn get_schedule(State(app):State<App>,h:HeaderMap)->ApiResult<Json<schedule::SpeedSchedule>>{
+    authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(read_schedule(&db).map_err(internal)?))
+}
+async fn set_schedule(State(app):State<App>,h:HeaderMap,Json(s):Json<schedule::SpeedSchedule>)->ApiResult<Json<schedule::SpeedSchedule>>{
+    authorize(&app,&h)?;s.validate().map_err(invalid)?;let _g=app.0.mutations.lock().await;
+    let e=app.0.engine.lock().await.clone();
+    let effective={let db=app.0.db.lock().map_err(internal)?;
+        let base=read_limits(&db).map_err(internal)?;
+        db.execute("INSERT INTO settings(key,value) VALUES('speed_schedule',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&s).map_err(internal)?]).map_err(internal)?;s.effective(base)};
+    if let Some(e)=e{e.set_limits(effective).map_err(internal)?;}Ok(Json(s))
+}
 async fn get_limits(State(app):State<App>,h:HeaderMap)->ApiResult<Json<SpeedLimits>>{
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(read_limits(&db).map_err(internal)?))
 }
@@ -50,11 +67,13 @@ async fn set_limits(State(app):State<App>,h:HeaderMap,Json(limits):Json<SpeedLim
     authorize(&app,&h)?;limits.config().map_err(invalid)?;
     let _g=app.0.mutations.lock().await;
     let e=app.0.engine.lock().await.clone();
-    {
+    let effective={
         let db=app.0.db.lock().map_err(internal)?;
+        let schedule=read_schedule(&db).map_err(internal)?;
         db.execute("INSERT INTO settings(key,value) VALUES('speed_limits',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&limits).map_err(internal)?]).map_err(internal)?;
-    }
-    if let Some(e)=e {e.set_limits(limits).map_err(internal)?;}
+        schedule.effective(limits)
+    };
+    if let Some(e)=e {e.set_limits(effective).map_err(internal)?;}
     Ok(Json(limits))
 }
 async fn session_stats(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
@@ -214,11 +233,28 @@ async fn enqueue(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(m):
     let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;
     let db=app.0.db.lock().map_err(internal)?;queue::enqueue(&db,&t.hash,m).map_err(internal)?;Ok(StatusCode::NO_CONTENT)
 }
-async fn queue_tick(app:&App)->anyhow::Result<()>{
+async fn queue_tick(app:&App,clock:&mut queue::SeedClock)->anyhow::Result<()>{
     let _g=app.0.mutations.lock().await;
     let Some(e)=app.0.engine.lock().await.clone() else{return Ok(())};
-    let (q,s)={let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;(queue::entries(&db)?,queue::settings(&db)?)};
+    let rows=e.list();
+    let (mut q,s,limits)={
+        let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;
+        let q=queue::entries(&db)?;let s=queue::settings(&db)?;let limits=effective_limits(&db)?;
+        clock.sample(&db,&rows,&q)?;
+        (queue::entries(&db)?,s,limits)
+    };
+    e.set_limits(limits)?;
     if q.is_empty(){return Ok(())}
+    // Seed policy is opt-in and only applies to queue-managed torrents.
+    for t in &rows{
+        if let Some(entry)=q.get(&t.hash){
+            if queue::seed_limit_reached(t,entry,s){
+                if !t.paused{e.pause(t.id,true).await?;}
+                {let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;queue::remove(&db,&t.hash)?;}
+                q.remove(&t.hash);
+            }
+        }
+    }
     let plan=queue::plan(&e.list(),&q,s);
     // Never start extra jobs if a necessary pause fails.
     for id in plan.pause{e.pause(id,true).await?;}
@@ -240,11 +276,11 @@ async fn main()->Result<()> {
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
-    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),read_limits(&db)?).await?))}else{None};
+    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
-    let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);loop{tick.tick().await;let _=queue_tick(&worker_app).await;}});
+    let routes=Router::new().route("/api/status",get(status)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (local development only)");
     axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
     queue_worker.abort();let _=queue_worker.await;
