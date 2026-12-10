@@ -7,6 +7,7 @@ on:
       - 'crates/engine/**'
       - 'crates/daemon/**'
       - 'tests/**'
+      - 'scripts/ci/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/native-engine.yml'
@@ -19,24 +20,71 @@ permissions:
 jobs:
   libtorrent:
     name: libtorrent v2/hybrid/WebSeed qualification (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      RLT_PREBUILT_DIR: ${{ github.workspace }}/.native-ci
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        timeout-minutes: 3
+        run: |
+          if ! command -v ninja >/dev/null || ! test -f /usr/include/boost/asio.hpp || ! test -f /usr/include/openssl/ssl.h; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libboost-dev libssl-dev
+          fi
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-            crates/engine-native/target
-          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: native-${{ runner.os }}-${{ runner.arch }}-
-      - run: sudo apt-get update && sudo apt-get install -y build-essential cmake libboost-dev libssl-dev
-      - run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1
-
-      - run: cargo test -p flux-engine --features native-engine --lib
-      - run: cargo check -p fluxd --features native-engine
-      - run: cargo build -p fluxd --features native-engine
-      - run: python3 tests/smoke.py
+          key: native-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: native-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Resolve pinned native sources and ABI cache key
+        id: abi
+        timeout-minutes: 3
+        run: bash scripts/ci/native-prebuild.sh resolve
+      - name: Restore native static libraries
+        id: native
+        uses: actions/cache/restore@v4
+        with:
+          path: .native-ci
+          key: flux-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}
+      - name: Build native libraries once (cold cache)
+        if: steps.native.outputs.cache-hit != 'true'
+        timeout-minutes: 12
+        run: bash scripts/ci/native-prebuild.sh build
+      - name: Verify static libraries
+        run: bash scripts/ci/native-prebuild.sh verify
+      - name: Save native libraries immediately
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .native-ci
+          key: flux-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}
+      - name: Restore Rust build cache
+        uses: actions/cache@v4
+        with:
+          path: target/native
+          key: native-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: |
+            native-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}-
+      - name: Compile qualification tests
+        timeout-minutes: 5
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml --no-run
+      - name: Run protocol qualification
+        timeout-minutes: 5
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - name: Compile and run native engine unit tests
+        timeout-minutes: 5
+        run: cargo test -p flux-engine --features native-engine --lib -- --nocapture
+      - name: Build actual native daemon
+        timeout-minutes: 5
+        run: cargo build -p fluxd --features native-engine
+      - name: Real daemon smoke tests
+        timeout-minutes: 4
+        run: FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v

@@ -6,7 +6,7 @@ class Smoke(unittest.TestCase):
             root=pathlib.Path(d)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
-            binary=pathlib.Path("target/debug/fluxd"+(".exe" if os.name=="nt" else "")).resolve()
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
             with open(root/"log","w+") as log:
                 p=subprocess.Popen([str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads")],stdout=log,stderr=log)
                 def req(path, body=None, token=None, headers=None):
@@ -89,7 +89,7 @@ class Smoke(unittest.TestCase):
             root=pathlib.Path(d)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
-            binary=pathlib.Path("target/debug/fluxd"+(".exe" if os.name=="nt" else "")).resolve()
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
             cmd=[str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--disable-dht","--disable-trackers"]
             password="test-password-only-123"
             def req(path, body=None, token=None):
@@ -197,7 +197,7 @@ class Smoke(unittest.TestCase):
             root=pathlib.Path(d)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-            binary=pathlib.Path("target/debug/fluxd"+(".exe" if os.name=="nt" else "")).resolve()
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
             cmd=[str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--disable-dht","--disable-trackers"]
             password="test-password-only-123"
             origin=f"http://127.0.0.1:{port}"
