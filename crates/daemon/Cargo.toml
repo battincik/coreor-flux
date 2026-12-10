@@ -20,6 +20,9 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
 url = "2"
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+tokio-util = { version = "0.7", features = ["io"] }
 [dev-dependencies]
 tempfile = "3"
 
