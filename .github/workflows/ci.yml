@@ -52,7 +52,7 @@ jobs:
           npm --prefix apps/web run build
           cd apps/web
           npx playwright install --with-deps chromium
-          npm run test:e2e
+          FLUX_TEST_HTTPS_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.pull_request.head.sha || github.sha }}/tests/fixtures/hello.torrent" npm run test:e2e
   web:
     runs-on: ubuntu-latest
     defaults:

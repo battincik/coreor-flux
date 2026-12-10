@@ -167,7 +167,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
 }
 async fn status(State(app):State<App>) -> ApiResult<Json<Value>> {
     let db=app.0.db.lock().map_err(internal)?;
-    Ok(Json(json!({"initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0","engine":if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"},"max_speed_kib":SpeedLimits::MAX_KIB,"transcode_available":app.0.ffmpeg.is_some()})))
+    Ok(Json(json!({"product":"coreor-flux","initialized":get_setting(&db,"password").map_err(internal)?.is_some(),"version":"0.1.0","engine":if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"},"max_speed_kib":SpeedLimits::MAX_KIB,"transcode_available":app.0.ffmpeg.is_some()})))
 }
 #[derive(Deserialize)] struct Setup { code:String, password:String, policy:String }
 async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<Value>> {

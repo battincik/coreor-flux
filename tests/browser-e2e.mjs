@@ -46,6 +46,16 @@ try{
  await page.getByRole('button',{name:'Add',exact:true}).click();
  await page.getByText('Added: 1 · Failed: 0',{exact:true}).waitFor();
  await page.getByText('fixture.bin',{exact:true}).first().waitFor();
+ // CI fixture served by GitHub over public HTTPS, never a mocked response.
+ if(process.env.FLUX_TEST_HTTPS_URL){
+   const urlField=page.getByPlaceholder('https://example.org/file.torrent',{exact:true});
+   await urlField.fill(process.env.FLUX_TEST_HTTPS_URL);
+   const added=page.waitForResponse(r=>r.url().endsWith('/api/torrents')&&r.request().method()==='POST');
+   await page.getByRole('button',{name:'Add',exact:true}).click();
+   assert.equal((await added).status(),200);
+   await page.getByText('hello.txt',{exact:true}).first().waitFor();
+   console.log('PASS public HTTPS metainfo import');
+ }
  const rootListing=page.waitForResponse(r=>r.url().endsWith('/api/files/list?path=')&&r.request().method()==='GET');
  await page.getByRole('button',{name:'Files & media',exact:true}).click();
  const listing=await rootListing;assert.equal(listing.status(),200);

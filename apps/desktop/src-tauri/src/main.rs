@@ -2,6 +2,7 @@
 use anyhow::{Context,Result,ensure};
 use clap::Parser;
 use std::{path::PathBuf,process::{Child,Command,Stdio},net::{TcpListener,TcpStream,SocketAddr},sync::Mutex,time::{Duration,Instant}};
+use std::io::{Read,Write};
 use tauri::{Manager,WebviewUrl,WebviewWindowBuilder,WindowEvent,RunEvent,menu::{Menu,MenuItem,CheckMenuItem},tray::TrayIconBuilder};
 
 use tauri_plugin_autostart::ManagerExt;
@@ -18,6 +19,9 @@ struct Args{
     #[arg(long,requires="daemon")]keep_daemon:bool,
     /// Start hidden in the system tray.
     #[arg(long)]start_hidden:bool,
+    /// CI-only qualification; unavailable in the production binary.
+    #[cfg(feature="desktop-qualification")]
+    #[arg(long)]qualify_desktop:bool,
 }
 struct Managed{child:Mutex<Option<Child>>,keep:bool}
 impl Managed{
@@ -38,11 +42,50 @@ impl Managed{
     }
 }
 impl Drop for Managed{fn drop(&mut self){self.stop();}}
-fn reachable(addr:SocketAddr)->bool{TcpStream::connect_timeout(&addr,Duration::from_millis(200)).is_ok()}
+fn reachable(addr:SocketAddr)->bool{
+    fn probe(addr:SocketAddr)->Result<bool>{
+        let mut socket=TcpStream::connect_timeout(&addr,Duration::from_millis(250))?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+        write!(socket,"GET /api/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n")?;
+        let mut bytes=Vec::new();socket.take(8193).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=8192,"oversized status response");
+        let split=bytes.windows(4).position(|w|w==b"\r\n\r\n").context("invalid HTTP response")?;
+        let header=std::str::from_utf8(&bytes[..split])?;
+        ensure!(header.lines().next().is_some_and(|l|l.starts_with("HTTP/1.1 200 ")||l.starts_with("HTTP/1.0 200 ")),"unexpected HTTP status");
+        let body:serde_json::Value=serde_json::from_slice(&bytes[split+4..])?;
+        Ok(body["product"]=="coreor-flux"&&body["initialized"].is_boolean()&&body["version"].is_string())
+    }
+    probe(addr).unwrap_or(false)
+}
+fn show_main(app:&tauri::AppHandle){if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}}
+#[cfg(feature="desktop-qualification")]
+fn qualify(app:tauri::AppHandle){
+    // Real window + native autostart backend in an isolated runner account.
+    std::thread::spawn(move||{
+        let result=(||->Result<()>{
+            let w=app.get_webview_window("main").context("window missing")?;
+            ensure!(w.is_visible()?,"window should initially be visible");
+            let auto=app.autolaunch();
+            ensure!(!auto.is_enabled()?,"qualification requires fresh autostart state");
+            let check=(||->Result<()>{auto.enable()?;ensure!(auto.is_enabled()?,"autostart registration failed");Ok(())})();
+            let cleanup=auto.disable();
+            check?;cleanup?;ensure!(!auto.is_enabled()?,"autostart cleanup failed");
+            w.close()?;
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while w.is_visible()?{ensure!(Instant::now()<deadline,"close did not hide window");std::thread::sleep(Duration::from_millis(50));}
+            show_main(&app);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while !w.is_visible()?{ensure!(Instant::now()<deadline,"show did not restore window");std::thread::sleep(Duration::from_millis(50));}
+            Ok(())
+        })();
+        match result{Ok(())=>{println!("PASS desktop: OS autostart register/remove, close-to-tray and restore");app.exit(0)},Err(e)=>{eprintln!("Desktop qualification failed: {e:#}");app.exit(1)}}
+    });
+}
 fn launch(args:&Args)->Result<Managed>{
     let addr=SocketAddr::from(([127,0,0,1],args.port));
     ensure!(args.port!=0,"invalid port");
-    let state=Managed{child:Mutex::new(None),keep:args.keep_daemon};
+    let mut state=Managed{child:Mutex::new(None),keep:false};
     if let Some(binary)=args.daemon.as_ref(){
         ensure!(args.data.is_some()&&args.downloads.is_some()&&args.web.is_some(),"managed mode requires --data, --downloads and --web");
         let binary=binary.canonicalize()?;ensure!(binary.is_file(),"daemon is not a file");
@@ -59,6 +102,7 @@ fn launch(args:&Args)->Result<Managed>{
             std::thread::sleep(Duration::from_millis(100));
         }
     }else{ensure!(reachable(addr),"no daemon listening; start fluxd or provide --daemon");}
+    state.keep=args.keep_daemon;
     Ok(state)
 }
 fn startup_args(args:&Args)->Result<Vec<String>>{
@@ -77,6 +121,7 @@ fn startup_args(args:&Args)->Result<Vec<String>>{
 fn main()->Result<()>{
     let args=Args::parse();let state=launch(&args)?;let url=format!("http://127.0.0.1:{}",args.port);
     let allowed:url::Url=url.parse()?;let hidden=args.start_hidden;
+    #[cfg(feature="desktop-qualification")]let qualify_desktop=args.qualify_desktop;
     let startup=startup_args(&args);let registration_allowed=startup.is_ok();
     let app=tauri::Builder::default().plugin(tauri_plugin_autostart::Builder::new().args(startup.unwrap_or_default()).build()).manage(state)
         .setup(move|app|{
@@ -84,7 +129,7 @@ fn main()->Result<()>{
             WebviewWindowBuilder::new(app,"main",WebviewUrl::External(allowed.clone())).title("Coreor Flux").visible(!hidden).inner_size(1200.,800.).min_inner_size(360.,480.)
                 .on_navigation(move|u|u.origin()==origin).build()?;
             let show=MenuItem::with_id(app,"show","Open Coreor Flux",true,None::<&str>)?;
-            let quit=MenuItem::with_id(app,"quit","Exit",true,None::<&str>)?;
+            let quit=MenuItem::with_id(app,"quit",if app.state::<Managed>().keep{"Exit (keep daemon running)"}else{"Exit"},true,None::<&str>)?;
             let auto=CheckMenuItem::with_id(app,"autostart","Start at sign-in",registration_allowed,app.autolaunch().is_enabled().unwrap_or(false),None::<&str>)?;
             let auto_item=auto.clone();
             let menu=Menu::with_items(app,&[&show,&auto,&quit])?;
@@ -95,11 +140,12 @@ fn main()->Result<()>{
                     if let Err(err)=result{eprintln!("Autostart change failed: {err}");}
                     let _=auto_item.set_checked(manager.is_enabled().unwrap_or(false));
                 },
-                "show"=>{if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}},
+                "show"=>show_main(app),
                 "quit"=>app.exit(0),_=>{}
             });
             if let Some(icon)=app.default_window_icon(){tray=tray.icon(icon.clone());}
             tray.build(app)?;
+            #[cfg(feature="desktop-qualification")]if qualify_desktop{qualify(app.handle().clone());}
             Ok(())
         })
         .on_window_event(|window,event|{if let WindowEvent::CloseRequested{api,..}=event{api.prevent_close();let _=window.hide();}})
@@ -109,3 +155,7 @@ fn main()->Result<()>{
 }
 
 #[cfg(test)]mod tests{use super::*;#[test]fn attach_autostart_arguments(){let a=Args::try_parse_from(["flux","--port","9123"]).unwrap();assert_eq!(startup_args(&a).unwrap(),vec!["--port","9123","--start-hidden"]);}}
+
+#[cfg(test)]mod endpoint_tests{use super::*;fn server(body:&'static str)->SocketAddr{let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();std::thread::spawn(move||{let(mut stream,_)=listener.accept().unwrap();let mut request=[0;1024];let _=stream.read(&mut request);let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);});addr}
+#[test]fn rejects_unrelated_local_http_service(){assert!(!reachable(server("{\"version\":\"0.1.0\"}")));}
+#[test]fn accepts_flux_status(){assert!(reachable(server("{\"product\":\"coreor-flux\",\"version\":\"0.1.0\",\"initialized\":false}")));}}
