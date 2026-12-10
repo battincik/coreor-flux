@@ -37,3 +37,6 @@ Open Account security after login, re-enter the password, add the displayed key 
 
 ### Desktop development launcher
 Build `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml`. Run `coreor-flux-desktop --port 9091` to attach to a running local daemon. To launch one from the desktop use `--daemon /absolute/path/to/fluxd --data ./data --downloads ./downloads --web ./apps/web/dist`. Setup code stays in the launching console. Closing the window hides it in the tray; Exit closes a managed child through its private stdin pipe unless `--keep-daemon` is set. Existing independently started daemons are never stopped by the launcher. OS autostart, packaged installer and interactive tray testing are not yet verified.
+
+### Experimental existing tunnel clients and FFmpeg
+Configure explicit absolute `--tailscale`, `--cloudflared`, and/or `--ffmpeg` executable paths. Tunnel control is available only to the local administrator, requires password/MFA and an already configured approved HTTPS origin. Existing Tailscale Serve configuration is never overwritten; only the app-owned foreground process is stopped. For Cloudflare, set a private named tunnel and correct ingress in the provider first; tokens are not persisted. Do not expose the development daemon publicly. FFmpeg streams bounded fragmented MP4 without seeking.

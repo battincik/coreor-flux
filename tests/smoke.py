@@ -310,6 +310,8 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/remote/enabled",{"enabled":True},local)[0],204)
                     self.assertEqual(req("/status",headers=host)[0],200)
                     self.assertEqual(req("/me",token=new,headers=host)[0],401)
+                    self.assertEqual(req("/remote/tunnel/start",{"provider":"tailscale","password":"new-password-test-456"},local)[0],400)
+                    self.assertEqual(req("/remote/tunnel/stop",{},local)[0],204)
                 finally:p.terminate();p.wait(timeout=10)
     def test_managed_daemon_stdin_shutdown(self):
         with tempfile.TemporaryDirectory() as d:
