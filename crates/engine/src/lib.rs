@@ -40,7 +40,7 @@ pub struct NetworkOptions{
 #[cfg(feature="native-engine")]
 mod native;
 #[cfg(feature="native-engine")]
-pub use native::Engine;
+pub use native::{Engine,create_metainfo as create_native_metainfo};
 #[cfg(not(feature="native-engine"))]
 pub struct Engine(Arc<Session>);
 #[cfg(not(feature="native-engine"))]

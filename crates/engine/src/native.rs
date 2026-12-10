@@ -132,3 +132,16 @@ impl Engine{
     pub async fn forget(&self,id:usize)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;self.session.remove_torrent(h,RemoveFlags::NONE)?;s.db.execute("DELETE FROM transfers WHERE id=?1",[id])?;s.handles.remove(&id);s.hashes.remove(&id);s.requested.remove(&id);s.peers.remove(&id);Ok(())}
     pub async fn stop(&self){if let Ok(mut s)=self.lock(){let _=self.drain(&mut s);let _=self.request_saves(&mut s);let deadline=Instant::now()+Duration::from_secs(8);while !s.requested.is_empty()&&Instant::now()<deadline{self.session.wait_for_alert(Duration::from_millis(100));if self.drain(&mut s).is_err(){break}}}}
 }
+
+pub fn create_metainfo(path:&Path,format:&str,trackers:Vec<String>,piece_length:u32,private:bool)->Result<(Vec<u8>,String)>{
+    use rlibtorrent::{CreateFlags,CreateTorrent};
+    ensure!((16384..=16*1024*1024).contains(&piece_length)&&piece_length.is_power_of_two(),"invalid piece size");
+    let flags=match format{"v1"=>CreateFlags::V1_ONLY,"v2"=>CreateFlags::V2_ONLY,"hybrid"=>CreateFlags::NONE,_=>anyhow::bail!("invalid format")};
+    let mut builder=CreateTorrent::new().piece_size(piece_length as i32).flags(flags).private(private);
+    for tracker in trackers{builder=builder.tracker(&tracker)}
+    let bytes=builder.build(path)?;
+    ensure!(!bytes.is_empty()&&bytes.len()<=4*1024*1024,"metadata too large");
+    let info=TorrentInfo::from_bytes(&bytes)?;
+    let hash=info.info_hash().to_hex();
+    Ok((bytes,hash))
+}

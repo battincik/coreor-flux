@@ -285,7 +285,8 @@ async fn history(State(app):State<App>,h:HeaderMap,Query(q):Query<HistoryQuery>)
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;let rows=catalog::history(&db,q.before.unwrap_or(i64::MAX)).map_err(internal)?;Ok(Json(json!({"history":rows})))
 }
 async fn clear_history(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{authorize(&app,&h)?;app.0.db.lock().map_err(internal)?.execute("DELETE FROM history",[]).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
-fn allowed_source(root:&std::path::Path, relative:&str)->Result<PathBuf>{
+fn allowed_source(root:&std::path::Path, relative:&str)->Result<PathBuf>{allowed_creation_source(root,relative,false)}
+fn allowed_creation_source(root:&std::path::Path, relative:&str,allow_dir:bool)->Result<PathBuf>{
     use std::path::Component;
     ensure!(!relative.is_empty()&&relative.len()<=4096&&!relative.contains('\\'),"invalid source");
     let mut p=root.to_owned();
@@ -296,11 +297,22 @@ fn allowed_source(root:&std::path::Path, relative:&str)->Result<PathBuf>{
         let meta=std::fs::symlink_metadata(&p)?;
         ensure!(!meta.file_type().is_symlink(),"symlink is not allowed");
     }
-    let p=p.canonicalize()?;ensure!(p.starts_with(root)&&p.is_file(),"not an allowed file");Ok(p)
+    let p=p.canonicalize()?;ensure!(p.starts_with(root)&&(p.is_file()||allow_dir&&p.is_dir()),"not an allowed source");Ok(p)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateMetainfo{source:String,trackers:Vec<String>,piece_length:u32}
+struct CreateMetainfo{source:String,trackers:Vec<String>,piece_length:u32,#[serde(default="default_format")]format:String,#[serde(default)]private:bool}
+fn default_format()->String{"v1".into()}
+#[cfg(feature="native-engine")]
+fn validate_creation_tree(path:&std::path::Path,piece_length:u32)->Result<()>{
+    ensure!(piece_length>=16384&&piece_length<=16*1024*1024&&piece_length.is_power_of_two(),"invalid piece size");
+    let mut pending=vec![path.to_owned()];let mut count=0u64;let mut pieces=0u64;
+    while let Some(p)=pending.pop(){let m=std::fs::symlink_metadata(&p)?;ensure!(!m.file_type().is_symlink(),"symlink forbidden");count+=1;ensure!(count<=20_000,"too many paths");
+        if m.is_dir(){for entry in std::fs::read_dir(&p)?{let e=entry?;ensure!(pending.len()<20_000,"too many paths");pending.push(e.path());}}
+        else{ensure!(m.is_file(),"special file forbidden");pieces=pieces.checked_add(m.len().div_ceil(piece_length as u64)).context("size overflow")?;ensure!(pieces<=100_000,"metadata budget exceeded");}
+    }
+    ensure!(pieces>0,"empty source");Ok(())
+}
 async fn create_metainfo(State(app):State<App>,h:HeaderMap,Json(body):Json<CreateMetainfo>)->ApiResult<Json<Value>>{
     authorize(&app,&h)?;
     if body.trackers.len()>32{return Err(invalid(()))}
@@ -310,8 +322,17 @@ async fn create_metainfo(State(app):State<App>,h:HeaderMap,Json(body):Json<Creat
         if !matches!(u.scheme(),"http"|"https"|"udp")||u.host().is_none()||!u.username().is_empty()||u.password().is_some()||u.fragment().is_some(){return Err(invalid(()))}
     }
     let _g=app.0.creation.try_lock().map_err(|_|ErrCode(StatusCode::CONFLICT,"creation_busy"))?;
-    let path=allowed_source(&app.0.root,&body.source).map_err(invalid)?;
-    let (bytes,hash)=flux_engine::create_single_file(&path,body.trackers,body.piece_length).await.map_err(invalid)?;
+    #[cfg(not(feature="native-engine"))]
+    let (bytes,hash)={
+        if body.format!="v1"||body.private{return Err(invalid(()))}
+        let path=allowed_source(&app.0.root,&body.source).map_err(invalid)?;
+        flux_engine::create_single_file(&path,body.trackers,body.piece_length).await.map_err(invalid)?
+    };
+    #[cfg(feature="native-engine")]
+    let (bytes,hash)={
+        let path=allowed_creation_source(&app.0.root,&body.source,true).map_err(invalid)?;
+        tokio::task::spawn_blocking(move||{validate_creation_tree(&path,body.piece_length)?;flux_engine::create_native_metainfo(&path,&body.format,body.trackers,body.piece_length,body.private)}).await.map_err(internal)?.map_err(invalid)?
+    };
     Ok(Json(json!({"metainfo":STANDARD.encode(bytes),"hash":hash})))
 }
 async fn peers(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{

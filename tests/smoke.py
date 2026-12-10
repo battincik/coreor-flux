@@ -135,6 +135,19 @@ class Smoke(unittest.TestCase):
                     until(token,lambda t:t["id"]==tid and t["paused"] and t["queue"] is None)
                     self.assertEqual(req("/settings/speed",{"download_kib":2048,"upload_kib":512},token)[0],200)
                     self.assertEqual(req("/session/stats",token=token)[0],200)
+                    if req("/status")[1]["engine"]=="libtorrent":
+                        for fmt in ("v2","hybrid"):
+                            (root/"downloads"/f"{fmt}.bin").write_bytes(("fixture-"+fmt).encode())
+                            status,result=req("/metainfo/create",{"source":f"{fmt}.bin","trackers":[],"piece_length":16384,"format":fmt,"private":True},token)
+                            self.assertEqual(status,200)
+                            self.assertEqual(len(result["hash"]),64 if fmt=="v2" else 40)
+                            status,added2=req("/torrents",{"magnet":None,"metainfo":result["metainfo"],"folder":f"native-{fmt}","paused":True},token)
+                            self.assertEqual(status,200)
+                            ident=added2["id"]
+                            until(token,lambda t:t["id"]==ident and t["paused"])
+                            self.assertEqual(req(f"/torrents/{ident}/native",{"limits":{"download_kib":512,"upload_kib":128}},token)[0],204)
+                            self.assertEqual(req(f"/torrents/{ident}/native",{"priorities":[7]},token)[0],204)
+                            self.assertEqual(req(f"/torrents/{ident}/forget",{"keep_history":False},token)[0],204)
                     self.assertEqual(req("/files/list",token=token)[0],200)
                     request=urllib.request.Request(f"http://127.0.0.1:{port}/api/files/content?path=fixture.bin",headers={"Authorization":"Bearer "+token,"Range":"bytes=1-3"})
                     with urllib.request.urlopen(request,timeout=10) as response:
