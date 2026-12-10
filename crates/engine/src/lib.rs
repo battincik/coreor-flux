@@ -59,13 +59,13 @@ impl Engine {
             paused: t.is_paused(), stats: serde_json::to_value(t.stats()).unwrap_or_default(),
         }).collect())
     }
-    pub async fn add(&self, magnet: Option<String>, bytes: Option<Vec<u8>>, folder: PathBuf, paused: bool) -> Result<usize> {
+    pub async fn add(&self, magnet: Option<String>, bytes: Option<Vec<u8>>, folder: PathBuf, paused: bool, limits: SpeedLimits) -> Result<usize> {
         let add = match (magnet, bytes) {
             (Some(m), None) => { ensure!(m.starts_with("magnet:?") && m.len() <= 16384, "invalid magnet"); AddTorrent::from_url(m) },
             (None, Some(b)) => { ensure!(!b.is_empty() && b.len() <= 4*1024*1024, "invalid metadata size"); AddTorrent::from_bytes(b) },
             _ => anyhow::bail!("exactly one source is required"),
         };
-        let opts = AddTorrentOptions { output_folder: Some(folder.to_str().context("non UTF-8 folder")?.to_owned()), paused, overwrite: false, ..Default::default() };
+        let opts = AddTorrentOptions { output_folder: Some(folder.to_str().context("non UTF-8 folder")?.to_owned()), paused, overwrite: false, ratelimits: limits.config()?, ..Default::default() };
         Ok(self.0.add_torrent(add, Some(opts)).await?.into_handle().context("no managed torrent")?.id())
     }
     pub async fn pause(&self, id: usize, paused: bool) -> Result<()> {

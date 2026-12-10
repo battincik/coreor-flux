@@ -45,6 +45,11 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/settings/speed",{"download_kib":1024,"upload_kib":256},token),(200,{"download_kib":1024,"upload_kib":256}))
                     self.assertEqual(req("/settings/speed",token=token),(200,{"download_kib":1024,"upload_kib":256}))
                     self.assertEqual(req("/session/stats",token=token)[0],503)
+                    self.assertEqual(req("/settings/queue")[0],401)
+                    self.assertEqual(req("/settings/queue",token=token),(200,{"max_downloads":3,"max_seeds":5}))
+                    self.assertEqual(req("/settings/queue",{"max_downloads":10001,"max_seeds":1},token)[0],400)
+                    self.assertEqual(req("/settings/queue",{"max_downloads":2,"max_seeds":4},token),(200,{"max_downloads":2,"max_seeds":4}))
+                    self.assertEqual(req("/torrents/1/queue",{"priority":0},token)[0],503)
                     self.assertEqual(req("/logout",{},token)[0],204)
                     self.assertEqual(req("/history",token=token)[0],401)
                 finally:

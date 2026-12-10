@@ -1,4 +1,5 @@
 mod catalog;
+mod queue;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -123,7 +124,8 @@ async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{author
 async fn engine(app:&App)->ApiResult<Arc<Engine>>{app.0.engine.lock().await.clone().ok_or(ErrCode(StatusCode::SERVICE_UNAVAILABLE,"network_locked"))}
 async fn list(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
     authorize(&app,&h)?;let torrents=engine(&app).await?.list();let db=app.0.db.lock().map_err(internal)?;
-    let mut out=Vec::with_capacity(torrents.len());for t in torrents {let l=catalog::labels(&db,&t.hash).map_err(internal)?;let mut v=serde_json::to_value(t).map_err(internal)?;v["labels"]=json!(l);out.push(v);}
+    let queued=queue::entries(&db).map_err(internal)?;
+    let mut out=Vec::with_capacity(torrents.len());for t in torrents {let l=catalog::labels(&db,&t.hash).map_err(internal)?;let membership=queued.get(&t.hash).map(|q|json!({"priority":q.priority,"order":q.order}));let mut v=serde_json::to_value(t).map_err(internal)?;v["labels"]=json!(l);v["queue"]=json!(membership);out.push(v);}
     Ok(Json(json!({"torrents":out})))
 }
 fn destination(root:&std::path::Path, folder:&str)->Result<PathBuf>{
@@ -136,17 +138,17 @@ fn destination(root:&std::path::Path, folder:&str)->Result<PathBuf>{
     let m=std::fs::symlink_metadata(&p)?; ensure!(!m.file_type().is_symlink() && m.is_dir(),"unsafe folder");
     let p=p.canonicalize()?; ensure!(p.parent()==Some(root),"outside root"); Ok(p)
 }
-#[derive(Deserialize)] struct Add { magnet:Option<String>, metainfo:Option<String>, folder:String, paused:bool }
+#[derive(Deserialize)] struct Add { magnet:Option<String>, metainfo:Option<String>, folder:String, paused:bool, #[serde(default)] limits:SpeedLimits }
 async fn add(State(app):State<App>,h:HeaderMap,Json(b):Json<Add>)->ApiResult<Json<Value>>{
     authorize(&app,&h)?;let _gate=app.0.mutations.lock().await;let e=engine(&app).await?;
     let path=destination(&app.0.root,&b.folder).map_err(invalid)?;
     let bytes=b.metainfo.map(|s|STANDARD.decode(s)).transpose().map_err(invalid)?;
-    let id=e.add(b.magnet,bytes,path,b.paused).await.map_err(invalid)?;
+    b.limits.config().map_err(invalid)?;let id=e.add(b.magnet,bytes,path,b.paused,b.limits).await.map_err(invalid)?;
     Ok(Json(json!({"id":id})))
 }
 async fn details(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{authorize(&app,&h)?;Ok(Json(engine(&app).await?.details(id).map_err(invalid)?))}
 #[derive(Deserialize)] struct Pause{paused:bool}
-async fn pause(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Pause>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;engine(&app).await?.pause(id,b.paused).await.map_err(invalid)?;Ok(StatusCode::NO_CONTENT)}
+async fn pause(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Pause>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;e.pause(id,b.paused).await.map_err(invalid)?;let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&t.hash).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
 #[derive(Deserialize)] struct Selection{ids:Vec<usize>}
 async fn select(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Selection>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;engine(&app).await?.select(id,b.ids).await.map_err(invalid)?;Ok(StatusCode::NO_CONTENT)}
 async fn label(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<catalog::Labels>)->ApiResult<StatusCode>{
@@ -161,7 +163,7 @@ async fn forget(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):J
     let hash=t.hash.clone();let snapshot=serde_json::to_value(t).map_err(internal)?;
     // Record only after successful engine removal. Disk files are never deleted here.
     e.forget(id).await.map_err(invalid)?;
-    if b.keep_history{let db=app.0.db.lock().map_err(internal)?;catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}
+    {let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&hash).map_err(internal)?;if b.keep_history{catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}}
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct HistoryQuery{before:Option<i64>}
@@ -169,6 +171,28 @@ async fn history(State(app):State<App>,h:HeaderMap,Query(q):Query<HistoryQuery>)
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;let rows=catalog::history(&db,q.before.unwrap_or(i64::MAX)).map_err(internal)?;Ok(Json(json!({"history":rows})))
 }
 async fn clear_history(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{authorize(&app,&h)?;app.0.db.lock().map_err(internal)?.execute("DELETE FROM history",[]).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
+async fn get_queue(State(app):State<App>,h:HeaderMap)->ApiResult<Json<queue::QueueSettings>>{
+    authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(queue::settings(&db).map_err(internal)?))
+}
+async fn set_queue(State(app):State<App>,h:HeaderMap,Json(s):Json<queue::QueueSettings>)->ApiResult<Json<queue::QueueSettings>>{
+    authorize(&app,&h)?;if !s.valid(){return Err(invalid(()))}let _g=app.0.mutations.lock().await;let db=app.0.db.lock().map_err(internal)?;queue::save_settings(&db,s).map_err(internal)?;Ok(Json(s))
+}
+async fn enqueue(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(m):Json<queue::Membership>)->ApiResult<StatusCode>{
+    authorize(&app,&h)?;if !m.valid(){return Err(invalid(()))}let _g=app.0.mutations.lock().await;let e=engine(&app).await?;
+    let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;
+    let db=app.0.db.lock().map_err(internal)?;queue::enqueue(&db,&t.hash,m).map_err(internal)?;Ok(StatusCode::NO_CONTENT)
+}
+async fn queue_tick(app:&App)->anyhow::Result<()>{
+    let _g=app.0.mutations.lock().await;
+    let Some(e)=app.0.engine.lock().await.clone() else{return Ok(())};
+    let (q,s)={let db=app.0.db.lock().map_err(|_|anyhow::anyhow!("database lock poisoned"))?;(queue::entries(&db)?,queue::settings(&db)?)};
+    if q.is_empty(){return Ok(())}
+    let plan=queue::plan(&e.list(),&q,s);
+    // Never start extra jobs if a necessary pause fails.
+    for id in plan.pause{e.pause(id,true).await?;}
+    for id in plan.start{e.pause(id,false).await?;}
+    Ok(())
+}
 #[tokio::main]
 async fn main()->Result<()> {
     let a=Args::parse();ensure!(a.port>0,"invalid port");
@@ -180,16 +204,18 @@ async fn main()->Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("another daemon uses this data directory")?;
     let db=Connection::open(data.join("flux.sqlite"))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-    catalog::migrate(&db)?;
+    catalog::migrate(&db)?;queue::migrate(&db)?;
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),read_limits(&db)?).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=Router::new().route("/api/status",get(status)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);loop{tick.tick().await;let _=queue_tick(&worker_app).await;}});
     println!("Coreor Flux: http://{host} (local development only)");
     axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
+    queue_worker.abort();let _=queue_worker.await;
     if let Some(e)=app.0.engine.lock().await.as_ref(){e.stop().await;}
     drop(lock);Ok(())
 }
