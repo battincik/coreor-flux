@@ -36,8 +36,10 @@ jobs:
       - if: runner.os == 'Linux'
         name: FFmpeg real stream qualification
         run: |
-          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y ffmpeg)
-          FLUX_TEST_FFMPEG="$(command -v ffmpeg)" python -u tests/smoke.py Smoke.test_real_ffmpeg_stream
+          python -m pip install --no-deps --only-binary=:all: --require-hashes -r tests/requirements-ffmpeg-linux.txt
+          export FLUX_TEST_FFMPEG="$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
+          "$FLUX_TEST_FFMPEG" -version
+          python -u tests/smoke.py Smoke.test_real_ffmpeg_stream
   web:
     runs-on: ubuntu-latest
     defaults:
