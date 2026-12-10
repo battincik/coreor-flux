@@ -95,3 +95,101 @@ fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
     leecher.recheck(&t).unwrap();
     until(||t.status().is_ok_and(|s|s.is_finished));
 }
+
+fn transport_settings(tcp:bool,utp:bool,ipv6:bool)->SettingsPack{
+    let mut p=local(false);
+    p.set_str(settings::strings::LISTEN_INTERFACES,if ipv6{"[::1]:0"}else{"127.0.0.1:0"}).unwrap();
+    for (key,value) in [(settings::bools::ENABLE_INCOMING_TCP,tcp),(settings::bools::ENABLE_OUTGOING_TCP,tcp),(settings::bools::ENABLE_INCOMING_UTP,utp),(settings::bools::ENABLE_OUTGOING_UTP,utp)]{p.set_bool(key,value).unwrap();}
+    p
+}
+fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("fixture.bin");std::fs::write(&file,&payload).unwrap();
+    let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
+    let a=NativeEngine::new(&transport_settings(tcp,utp,ipv6)).unwrap();until(||a.port()!=0);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let b=NativeEngine::new(&transport_settings(tcp,utp,ipv6)).unwrap();
+    let h=b.add(&meta,&dst,false).unwrap();
+    h.connect_peer(if ipv6{"::1"}else{"127.0.0.1"},a.port(),0,0).unwrap();
+    until(||h.status().is_ok_and(|s|s.is_finished));
+    assert_eq!(std::fs::read(dst.join("fixture.bin")).unwrap(),payload);
+}
+#[test]fn tcp_only_ipv4(){transfer_transport(true,false,false)}
+#[test]fn utp_only_ipv4(){transfer_transport(false,true,false)}
+#[test]fn tcp_only_ipv6(){transfer_transport(true,false,true)}
+
+#[test]fn private_http_tracker_discovery(){
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,AtomicU16,Ordering}};
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("private.bin");std::fs::write(&file,&payload).unwrap();
+    let server=TcpListener::bind("127.0.0.1:0").unwrap();server.set_nonblocking(true).unwrap();
+    let tracker=format!("http://{}/announce",server.local_addr().unwrap());
+    let port=Arc::new(AtomicU16::new(0));let target=port.clone();
+    let count=Arc::new(AtomicUsize::new(0));let announcements=count.clone();
+    let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+    let worker=std::thread::spawn(move||{
+        let deadline=Instant::now()+Duration::from_secs(75);
+        while !signal.load(Ordering::Relaxed)&&Instant::now()<deadline{
+            let Ok((mut socket,_))=server.accept()else{std::thread::sleep(Duration::from_millis(20));continue};
+            let _=socket.set_read_timeout(Some(Duration::from_secs(2)));let _=socket.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut request=String::new();let mut reader=BufReader::new(&mut socket);
+            if reader.read_line(&mut request).is_err(){continue}
+            loop{let mut line=String::new();if reader.read_line(&mut line).unwrap_or(0)==0||line=="\r\n"{break}}
+            drop(reader);
+            let mut body=b"d8:intervali60e5:peers".to_vec();
+            let peer=target.load(Ordering::Relaxed);
+            if request.starts_with("GET /announce?")&&request.contains("info_hash=")&&request.contains("peer_id="){
+                announcements.fetch_add(1,Ordering::Relaxed);
+                body.extend_from_slice(b"6:");body.extend_from_slice(&[127,0,0,1]);body.extend_from_slice(&peer.to_be_bytes());
+            }else{body.extend_from_slice(b"0:");}
+            body.push(b'e');
+            let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());let _=socket.write_all(&body);
+        }
+    });
+    let meta=create(&file,Format::V1,16384,true,&[tracker],&[]).unwrap();
+    assert!(inspect(&meta).unwrap().is_private());
+    let mut p=transport_settings(true,false,false);p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();
+    let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);port.store(a.port(),Ordering::Relaxed);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    // No manual peer, DHT or LSD. The private torrent discovers its seed through HTTP announce.
+    until(||h.status().is_ok_and(|s|s.is_finished));
+    assert_eq!(std::fs::read(dst.join("private.bin")).unwrap(),payload);
+    assert!(count.load(Ordering::Relaxed)>=2);
+    stop.store(true,Ordering::Relaxed);worker.join().unwrap();
+}
+
+#[test]fn udp_tracker_discovery(){
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,AtomicU16,Ordering}};
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("udp.bin");std::fs::write(&file,&payload).unwrap();
+    let server=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let tracker=format!("udp://{}/announce",server.local_addr().unwrap());
+    let port=Arc::new(AtomicU16::new(0));let target=port.clone();
+    let count=Arc::new(AtomicUsize::new(0));let announcements=count.clone();
+    let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+    let worker=std::thread::spawn(move||{
+        let deadline=Instant::now()+Duration::from_secs(75);let mut buf=[0u8;2048];
+        while !signal.load(Ordering::Relaxed)&&Instant::now()<deadline{
+            let Ok((n,addr))=server.recv_from(&mut buf)else{continue};if n<16{continue}
+            let action=u32::from_be_bytes(buf[8..12].try_into().unwrap());let tx=&buf[12..16];
+            let mut reply=Vec::new();
+            match action{
+                0 if buf[..8]==0x41727101980u64.to_be_bytes()=>{reply.extend_from_slice(&0u32.to_be_bytes());reply.extend_from_slice(tx);reply.extend_from_slice(&42u64.to_be_bytes());},
+                1 if n>=98&&buf[..8]==42u64.to_be_bytes()=>{announcements.fetch_add(1,Ordering::Relaxed);reply.extend_from_slice(&1u32.to_be_bytes());reply.extend_from_slice(tx);reply.extend_from_slice(&60u32.to_be_bytes());reply.extend_from_slice(&1u32.to_be_bytes());reply.extend_from_slice(&1u32.to_be_bytes());reply.extend_from_slice(&[127,0,0,1]);reply.extend_from_slice(&target.load(Ordering::Relaxed).to_be_bytes());},
+                _=>continue
+            }
+            let _=server.send_to(&reply,addr);
+        }
+    });
+    let meta=create(&file,Format::V1,16384,false,&[tracker],&[]).unwrap();
+    let mut p=transport_settings(true,false,false);p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();
+    let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);port.store(a.port(),Ordering::Relaxed);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    until(||h.status().is_ok_and(|s|s.is_finished));assert_eq!(std::fs::read(dst.join("udp.bin")).unwrap(),payload);
+    assert!(count.load(Ordering::Relaxed)>=2);stop.store(true,Ordering::Relaxed);worker.join().unwrap();
+}

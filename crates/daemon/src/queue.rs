@@ -98,6 +98,16 @@ pub fn plan(torrents:&[Torrent],queue:&HashMap<String,Entry>,s:QueueSettings)->P
         assert!(seed_limit_reached(&row,&Entry{seed_ms:60_000,..e(0,1)},QueueSettings{seed_minutes:1,..Default::default()}));
         row.stats["finished"]=serde_json::json!(false);assert!(!seed_limit_reached(&row,&e(0,1),QueueSettings{seed_ratio_milli:1000,..Default::default()}));
     }
+    #[test]fn ten_thousand_queue_plan(){
+        let start=std::time::Instant::now();
+        let rows:Vec<_>=(0..10_000).map(|id|t(id,true,id%5==0,"paused")).collect();
+        let q:HashMap<_,_>=rows.iter().map(|t|(t.hash.clone(),e((t.id%21)as i32-10,t.id as i64))).collect();
+        let p=plan(&rows,&q,QueueSettings{max_downloads:100,max_seeds:50,..Default::default()});
+        assert_eq!(p.start.len(),150);assert!(p.pause.is_empty());
+        assert_eq!(p.start.iter().copied().collect::<HashSet<_>>().len(),150);
+        assert_eq!(p.start.iter().filter(|id|**id%5==0).count(),50);
+        println!("FLUX_QUEUE_BENCHMARK records=10000 elapsed_ms={}",start.elapsed().as_millis());
+    }
     #[test]fn sqlite_persistence_and_order(){
         let db=Connection::open_in_memory().unwrap();db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);").unwrap();migrate(&db).unwrap();migrate(&db).unwrap();
         save_settings(&db,QueueSettings{max_downloads:2,max_seeds:4,..Default::default()}).unwrap();assert_eq!(settings(&db).unwrap().max_downloads,2);

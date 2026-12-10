@@ -78,6 +78,30 @@ try{
  await entry.getByRole('button',{name:'Open folder',exact:true}).click();
  assert.equal((await opened).status(),200);
  await page.getByRole('heading',{name:'Files & media · /existing',exact:true}).waitFor();
+ // Exercise the real history export path, not just CSV formatting.
+ const torrent=page.locator('article.torrent').filter({has:page.getByText('fixture.bin',{exact:true})}).first();
+ await torrent.getByRole('button',{name:'Remove torrent',exact:true}).click();
+ const confirm=page.locator('section.panel').filter({has:page.getByRole('heading',{name:'Remove torrent',exact:true})});
+ const removed=page.waitForResponse(r=>r.url().endsWith('/forget')&&r.request().method()==='POST');
+ await confirm.getByRole('button',{name:'Remove torrent',exact:true}).click();
+ assert.equal((await removed).status(),204);
+ await page.getByRole('button',{name:'Download history',exact:true}).click();
+ const history=page.locator('section.panel').filter({has:page.getByRole('heading',{name:'Download history',exact:true})});
+ await history.getByText('fixture.bin',{exact:true}).waitFor();
+ await history.getByLabel('Search names, hashes and tags',{exact:true}).fill('fixture.bin');
+ const filtered=page.waitForResponse(r=>r.url().includes('/api/history?')&&r.url().includes('query=fixture.bin'));
+ await history.getByRole('button',{name:'Search names, hashes and tags',exact:true}).click();
+ assert.equal((await filtered).status(),200);
+ for(const format of ['JSON','CSV']){
+   const pending=page.waitForEvent('download');await history.getByRole('button',{name:format,exact:true}).click();
+   const download=await pending;assert.equal(download.suggestedFilename(),'coreor-flux-history.'+format.toLowerCase());
+   const stream=await download.createReadStream();const chunks=[];for await(const chunk of stream)chunks.push(chunk);
+   const content=Buffer.concat(chunks).toString('utf8');
+   if(format==='JSON'){const rows=JSON.parse(content);assert.equal(rows.length,1);assert.equal(rows[0].snapshot.name,'fixture.bin');assert.equal(rows[0].event,'removed')}
+   else{assert.ok(content.startsWith('id,hash,event,name,at,bytes'));assert.ok(content.includes('"fixture.bin"'));assert.ok(content.includes('"removed"'))}
+ }
+ await history.getByRole('button',{name:'Cancel',exact:true}).click();
+ console.log('PASS filtered history JSON/CSV export');
  await page.setViewportSize({width:390,height:844});
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),'mobile horizontal overflow');
  await page.getByRole('button',{name:'Sign out',exact:true}).click();
