@@ -11,6 +11,11 @@ fn local(webseed:bool)->SettingsPack{
     p
 }
 fn until(mut f:impl FnMut()->bool){let start=Instant::now();while !f(){assert!(start.elapsed()<Duration::from_secs(60),"operation timed out");std::thread::sleep(Duration::from_millis(100));}}
+fn verify_bytes(path:&Path,expected:&[u8]){
+    let actual=std::fs::read(path).unwrap();
+    assert_eq!(actual.len(),expected.len(),"payload length mismatch: {}",path.display());
+    if let Some(i)=actual.iter().zip(expected).position(|(a,b)|a!=b){panic!("payload mismatch at offset {i}: read {}, expected {} ({})",actual[i],expected[i],path.display());}
+}
 fn bytes()->Vec<u8>{(0..400_000).map(|i|((i*17+i/16384)%251) as u8).collect()}
 fn verify_transfer(format:Format,want_v1:bool,want_v2:bool,magnet:bool){
     let root=tempfile::tempdir().unwrap();
@@ -26,11 +31,11 @@ fn verify_transfer(format:Format,want_v1:bool,want_v2:bool,magnet:bool){
     let h=if magnet{b.magnet(&info.make_magnet_uri(),&dest,false).unwrap()}else{b.add(&meta,&dest,false).unwrap()};
     h.connect_peer("127.0.0.1",a.port(),0,0).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
-    assert_eq!(std::fs::read(dest.join("fixture.bin")).unwrap(),payload);
+    b.flush(&h).unwrap();verify_bytes(&dest.join("fixture.bin"),&payload);
     b.rates(&h,128*1024,64*1024).unwrap();until(||h.download_limit().ok()==Some(128*1024)&&h.upload_limit().ok()==Some(64*1024));
     b.sequential(&h,true).unwrap();until(||h.flags().is_ok_and(|f|f.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD)));
     h.pause().unwrap();until(||h.flags().is_ok_and(|f|f.contains(TorrentFlags::PAUSED)));
-    b.forget(&h).unwrap();assert_eq!(std::fs::read(dest.join("fixture.bin")).unwrap(),payload);
+    b.forget(&h).unwrap();verify_bytes(&dest.join("fixture.bin"),&payload);
 }
 #[test]fn v2_actual_transfer(){verify_transfer(Format::V2,false,true,false)}
 #[test]fn hybrid_magnet_actual_transfer(){verify_transfer(Format::Hybrid,true,true,true)}
@@ -68,7 +73,7 @@ fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
     let worker=std::thread::spawn(move||{let deadline=Instant::now()+Duration::from_secs(75);while !signal.load(std::sync::atomic::Ordering::Relaxed)&&Instant::now()<deadline{match listener.accept(){Ok((s,_))=>{let _=serve(s,&data);},Err(_)=>std::thread::sleep(Duration::from_millis(20))}}});
     let meta=create(Path::new(&source),Format::V1,16384,false,&[],&[url]).unwrap();
     let e=NativeEngine::new(&local(true)).unwrap();let h=e.add(&meta,&dest,false).unwrap();
-    until(||h.status().is_ok_and(|s|s.is_finished));assert_eq!(std::fs::read(dest.join("fixture.bin")).unwrap(),payload);
+    until(||h.status().is_ok_and(|s|s.is_finished));e.flush(&h).unwrap();verify_bytes(&dest.join("fixture.bin"),&payload);
     stop.store(true,std::sync::atomic::Ordering::Relaxed);worker.join().unwrap();
 }
 
@@ -86,9 +91,9 @@ fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
     let h=seeder.add(&metainfo,&src,false).unwrap();until(||h.status().is_ok_and(|s|s.is_seeding));
     let leecher=NativeEngine::new(&local(false)).unwrap();let t=leecher.add(&metainfo,&dst,false).unwrap();
     let started=Instant::now();t.connect_peer("127.0.0.1",seeder.port(),0,0).unwrap();
-    until(||t.status().is_ok_and(|s|s.is_finished));let elapsed=started.elapsed().as_secs_f64();
+    until(||t.status().is_ok_and(|s|s.is_finished));leecher.flush(&t).unwrap();let elapsed=started.elapsed().as_secs_f64();
     let mut actual=std::fs::File::open(dst.join("benchmark.bin")).unwrap();let mut buf=vec![0u8;block.len()];
-    for _ in 0..SIZE/block.len(){actual.read_exact(&mut buf).unwrap();assert_eq!(buf,block);}
+    for _ in 0..SIZE/block.len(){actual.read_exact(&mut buf).unwrap();assert!(buf==block,"benchmark payload block mismatch");}
     assert_eq!(actual.read(&mut [0u8;1]).unwrap(),0);
     println!("FLUX_BENCHMARK bytes={SIZE} seconds={elapsed:.3} throughput_mib_s={:.2}",SIZE as f64/1048576.0/elapsed);
     // CI loopback is not a physical gigabit NIC benchmark; no artificial speed gate.
@@ -113,7 +118,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let h=b.add(&meta,&dst,false).unwrap();
     h.connect_peer(if ipv6{"::1"}else{"127.0.0.1"},a.port(),0,0).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
-    assert_eq!(std::fs::read(dst.join("fixture.bin")).unwrap(),payload);
+    b.flush(&h).unwrap();verify_bytes(&dst.join("fixture.bin"),&payload);
 }
 #[test]fn tcp_only_ipv4(){transfer_transport(true,false,false)}
 #[test]fn utp_only_ipv4(){transfer_transport(false,true,false)}
@@ -156,7 +161,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
     // No manual peer, DHT or LSD. The private torrent discovers its seed through HTTP announce.
     until(||h.status().is_ok_and(|s|s.is_finished));
-    assert_eq!(std::fs::read(dst.join("private.bin")).unwrap(),payload);
+    b.flush(&h).unwrap();verify_bytes(&dst.join("private.bin"),&payload);
     assert!(count.load(Ordering::Relaxed)>=2);
     stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
@@ -190,7 +195,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);port.store(a.port(),Ordering::Relaxed);
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
     let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
-    until(||h.status().is_ok_and(|s|s.is_finished));assert_eq!(std::fs::read(dst.join("udp.bin")).unwrap(),payload);
+    until(||h.status().is_ok_and(|s|s.is_finished));b.flush(&h).unwrap();verify_bytes(&dst.join("udp.bin"),&payload);
     assert!(count.load(Ordering::Relaxed)>=2);stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
 
@@ -248,7 +253,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(hits.load(Ordering::Relaxed)>0);
-    assert_eq!(std::fs::read(dst.join("dht.bin")).unwrap(),payload);
+    flux_engine_native::flush_completed(&b,&h).unwrap();verify_bytes(&dst.join("dht.bin"),&payload);
     stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
 
@@ -298,7 +303,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     // The relay has no payload and only advertises the seeder through BEP 11.
     h.connect_peer("127.0.0.1",relay.port(),0,0).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
-    assert!(sent.load(Ordering::Relaxed));assert_eq!(std::fs::read(dst.join("pex.bin")).unwrap(),payload);
+    assert!(sent.load(Ordering::Relaxed));b.flush(&h).unwrap();verify_bytes(&dst.join("pex.bin"),&payload);
     stop.store(true,Ordering::Relaxed);worker.join().unwrap().unwrap();
 }
 
@@ -324,7 +329,7 @@ fn lsd_fixture_discovery(){
         sock.send_to(announce.as_bytes(),"239.192.152.143:6771").unwrap();
         std::thread::sleep(Duration::from_millis(500));
     }
-    assert_eq!(std::fs::read(dst.join("lsd.bin")).unwrap(),payload);
+    b.flush(&h).unwrap();verify_bytes(&dst.join("lsd.bin"),&payload);
 }
 
 #[test]
@@ -345,5 +350,5 @@ fn https_tracker_discovery(){
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
     let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
-    assert_eq!(std::fs::read(dst.join("tls.bin")).unwrap(),payload);
+    b.flush(&h).unwrap();verify_bytes(&dst.join("tls.bin"),&payload);
 }

@@ -57,6 +57,12 @@ async fn concurrent_transfer_load(){
         let start=Instant::now();
         for h in &receivers{h.connect_peer("127.0.0.1",a.listen_port(),0,0).unwrap();}
         wait(||receivers.iter().all(|h|h.status().is_ok_and(|s|s.is_finished))).await;
+        for h in &receivers{h.flush_cache().unwrap();}
+        let deadline=Instant::now()+std::time::Duration::from_secs(15);let mut flushed=std::collections::HashSet::new();
+        while flushed.len()<count{
+            assert!(Instant::now()<deadline,"parallel disk flush timeout");b.wait_for_alert(std::time::Duration::from_millis(100));
+            for a in b.pop_alerts(){if a.type_name()==Some("cache_flushed_alert"){if let Some(h)=a.torrent{flushed.insert(h.info_hash().unwrap().to_hex());}}}
+        }
         let elapsed=start.elapsed().as_secs_f64();
         for n in 0..count{assert_eq!(std::fs::read(dst.join(format!("fixture-{n}.bin"))).unwrap(),data);}
         println!("FLUX_PARALLEL_BENCHMARK torrents={count} bytes={} seconds={elapsed:.3} throughput_mib_s={:.2}",count*data.len(),(count*data.len())as f64/1048576.0/elapsed);

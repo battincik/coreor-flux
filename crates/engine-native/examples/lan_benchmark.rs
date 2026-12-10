@@ -66,6 +66,7 @@ fn main()->Result<()>{
         wait(Duration::from_secs(1800),||{
             if let Ok(s)=h.status(){peak=peak.max(i64::from(s.download_payload_rate));s.is_finished}else{false}
         })?;
+        engine.flush(&h)?;
         let elapsed=start.elapsed().as_secs_f64();let bytes=files[0].size;
         let ticks=cpu_ticks().zip(before).map(|(a,b)|a.saturating_sub(b));
         println!("FLUX_LAN_BENCHMARK bytes={bytes} seconds={elapsed:.3} mbps={:.2} peak_mbps={:.2} startup_ms={startup} cpu_ticks={ticks:?} initial_rss={initial_rss:?} final_rss={:?}",bytes as f64*8.0/elapsed/1e6,peak as f64*8.0/1e6,rss());

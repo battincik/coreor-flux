@@ -21,6 +21,23 @@ pub fn create(path:&Path,format:Format,piece_size:i32,private:bool,trackers:&[St
     Ok(b.build(path)?)
 }
 pub fn inspect(bytes:&[u8])->Result<TorrentInfo>{Ok(TorrentInfo::from_bytes(bytes)?)}
+/// Wait for native disk cache release before an independent filesystem read.
+pub fn flush_completed(session:&Session,h:&TorrentHandle)->Result<()>{
+    use std::time::{Instant,Duration};
+    let hash=h.info_hash()?;
+    session.pop_alerts();
+    h.flush_cache()?;
+    let deadline=Instant::now()+Duration::from_secs(15);
+    while Instant::now()<deadline{
+        session.wait_for_alert(Duration::from_millis(100));
+        for alert in session.pop_alerts(){
+            if !alert.torrent.as_ref().is_some_and(|t|t.info_hash().is_ok_and(|v|v==hash)){continue}
+            if alert.type_name()==Some("file_error_alert"){anyhow::bail!("native file error during flush: {}",alert.message)}
+            if alert.type_name()==Some("cache_flushed_alert"){ensure!(h.status()?.error_code==0,"native disk error");return Ok(())}
+        }
+    }
+    anyhow::bail!("native disk cache flush acknowledgement timed out")
+}
 pub struct NativeEngine{session:Session}
 impl NativeEngine{
     pub fn new(settings:&SettingsPack)->Result<Self>{Ok(Self{session:Session::new(settings)?})}
@@ -38,6 +55,7 @@ impl NativeEngine{
         p.set_flags(flags);
         Ok(self.session.add_torrent(&p)?)
     }
+    pub fn flush(&self,h:&TorrentHandle)->Result<()>{flush_completed(&self.session,h)}
     pub fn port(&self)->u16{self.session.listen_port()}
     pub fn forget(&self,h:&TorrentHandle)->Result<()>{Ok(self.session.remove_torrent(h,RemoveFlags::NONE)?)}
     pub fn rates(&self,h:&TorrentHandle,down:i32,up:i32)->Result<()>{

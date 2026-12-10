@@ -19,7 +19,7 @@ fn init_store(db:&Connection)->Result<()>{
     if !exists{db.execute_batch("ALTER TABLE transfers ADD COLUMN file_priorities TEXT;")?;}
     Ok(())
 }
-struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,hashes:HashMap<usize,String>,by_hash:HashMap<String,usize>,unresolved:HashSet<usize>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
+struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,hashes:HashMap<usize,String>,by_hash:HashMap<String,usize>,unresolved:HashSet<usize>,flush_pending:HashMap<usize,Instant>,flushed:HashSet<usize>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
 pub struct Engine{session:Session,root:PathBuf,network:NetworkOptions,store:Mutex<Store>,started:Instant,limits:Mutex<SpeedLimits>,tuning:Mutex<Tuning>}
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn keys(info:&rlibtorrent::InfoHash)->Vec<String>{
@@ -122,7 +122,7 @@ impl Engine{
                 for k in keys(&info){ensure!(by_hash.insert(k,id).is_none(),"duplicate stored info hash");}if a.torrent_info().is_none(){unresolved.insert(id);}handles.insert(id,session.add_torrent(&a)?);hashes.insert(id,hash);
             }
         }
-        Ok(Self{session,root,network,store:Mutex::new(Store{db,handles,hashes,by_hash,unresolved,requested:HashSet::new(),last:Instant::now(),peers:HashMap::new()}),started:Instant::now(),limits:Mutex::new(limits),tuning:Mutex::new(Tuning::default())})
+        Ok(Self{session,root,network,store:Mutex::new(Store{db,handles,hashes,by_hash,unresolved,flush_pending:HashMap::new(),flushed:HashSet::new(),requested:HashSet::new(),last:Instant::now(),peers:HashMap::new()}),started:Instant::now(),limits:Mutex::new(limits),tuning:Mutex::new(Tuning::default())})
     }
     fn lock(&self)->Result<std::sync::MutexGuard<'_,Store>>{self.store.lock().map_err(|_|anyhow::anyhow!("native engine lock poisoned"))}
     fn drain(&self,s:&mut Store)->Result<()>{
@@ -133,6 +133,13 @@ impl Engine{
                 if let Some(id)=id{for k in aliases{s.by_hash.entry(k).or_insert(id);}}
                 id
             });
+            if let Some(id)=id{
+                match alert.type_name(){
+                    Some("cache_flushed_alert")=>{if s.flush_pending.remove(&id).is_some(){s.flushed.insert(id);}},
+                    Some("file_error_alert")=>{s.flush_pending.remove(&id);s.flushed.remove(&id);},
+                    _=>{}
+                }
+            }
             match alert.kind{
                 AlertKind::SaveResumeData{params}=>{if let Some(id)=id{s.db.execute("UPDATE transfers SET resume=?1 WHERE id=?2",params![params.write_resume_data()?,id])?;s.requested.remove(&id);}},
                 AlertKind::SaveResumeDataFailed{..}=>{if let Some(id)=id{s.requested.remove(&id);}},
@@ -146,7 +153,20 @@ impl Engine{
         for(id,h)in &s.handles{if !s.requested.contains(id){h.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT|ResumeDataFlags::FLUSH_DISK_CACHE)?;s.requested.insert(*id);}}
         Ok(())
     }
-    pub fn checkpoint(&self)->Result<()>{let mut s=self.lock()?;self.drain(&mut s)?;if s.last.elapsed()>=Duration::from_secs(30){self.request_saves(&mut s)?;s.last=Instant::now();}Ok(())}
+    pub fn checkpoint(&self)->Result<()>{
+        let mut s=self.lock()?;self.drain(&mut s)?;
+        // Completion is not published before the native disk cache is released.
+        // This is especially important for ordinary Win32 reads of memory-mapped files.
+        let states:Vec<_>=s.handles.iter().filter_map(|(id,h)|h.status().ok().map(|v|(*id,v.is_finished&&v.error_code==0))).collect();
+        for (id,finished) in states{
+            if !finished{s.flushed.remove(&id);s.flush_pending.remove(&id);continue}
+            if s.flushed.contains(&id){continue}
+            if s.flush_pending.get(&id).is_some_and(|v|v.elapsed()<Duration::from_secs(15)){continue}
+            s.handles[&id].flush_cache()?;
+            s.flush_pending.insert(id,Instant::now());
+        }
+        if s.last.elapsed()>=Duration::from_secs(30){self.request_saves(&mut s)?;s.last=Instant::now();}Ok(())
+    }
     pub fn set_limits(&self,limits:SpeedLimits)->Result<()>{
         let mut l=self.limits.lock().map_err(|_|anyhow::anyhow!("limits lock"))?;if *l==limits{return Ok(())}
         let mut p=SettingsPack::new();p.clear();configure_limits(&mut p,limits)?;self.session.apply_settings(&p)?;*l=limits;Ok(())
@@ -158,7 +178,7 @@ impl Engine{
             let state=if t.error_code!=0{"error"}else if paused{"paused"}else if !t.has_metadata||format!("{:?}",t.state).starts_with("Checking"){"initializing"}else{"live"};
             let remaining=(t.total_wanted-t.total_wanted_done).max(0);
             let eta=if t.download_payload_rate>0{Some((remaining/t.download_payload_rate as i64) as u64)}else{None};
-            Some(Torrent{id:*id,hash,name:Some(t.name),folder:PathBuf::from(t.save_path),paused,stats:json!({"state":state,"finished":t.is_finished,"progress_bytes":t.total_wanted_done.max(0),"total_bytes":t.total_wanted.max(0),"uploaded_bytes":t.total_payload_upload.max(0),"lifetime_upload":t.all_time_upload.max(0),"lifetime_download":t.all_time_download.max(0),"seeding_duration":t.seeding_duration.max(0),"error":if t.error_code!=0{Some(t.error)}else{None},"live":if paused{Value::Null}else{json!({"download_speed":{"mbps":t.download_payload_rate as f64/1048576.0},"upload_speed":{"mbps":t.upload_payload_rate as f64/1048576.0},"time_remaining":eta.map(|secs|json!({"duration":{"secs":secs}}))})}})})
+            Some(Torrent{id:*id,hash,name:Some(t.name),folder:PathBuf::from(t.save_path),paused,stats:json!({"state":state,"finished":t.is_finished&&s.flushed.contains(id)&&t.error_code==0,"disk_flush_pending":t.is_finished&&!s.flushed.contains(id)&&t.error_code==0,"progress_bytes":t.total_wanted_done.max(0),"total_bytes":t.total_wanted.max(0),"uploaded_bytes":t.total_payload_upload.max(0),"lifetime_upload":t.all_time_upload.max(0),"lifetime_download":t.all_time_download.max(0),"seeding_duration":t.seeding_duration.max(0),"error":if t.error_code!=0{Some(t.error)}else{None},"live":if paused{Value::Null}else{json!({"download_speed":{"mbps":t.download_payload_rate as f64/1048576.0},"upload_speed":{"mbps":t.upload_payload_rate as f64/1048576.0},"time_remaining":eta.map(|secs|json!({"duration":{"secs":secs}}))})}})})
         }).collect()
     }
     pub fn session_stats(&self)->Result<Value>{
@@ -189,8 +209,8 @@ impl Engine{
     }
     pub async fn pause(&self,id:usize,paused:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if paused{h.pause()?;}else{h.resume()?;}s.db.execute("UPDATE transfers SET paused=?1 WHERE id=?2",params![paused,id])?;Ok(())}
     pub async fn select(&self,id:usize,ids:Vec<usize>)->Result<()>{
-        let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;
-        let n=visible_indices(&info).len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;Ok(())
+        let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;
+        let n=visible_indices(&info).len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;s.flushed.remove(&id);s.flush_pending.remove(&id);Ok(())
     }
     pub fn details(&self,id:usize)->Result<Value>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let Some(info)=h.torrent_info()?else{return Ok(json!({"files":null}))};let p=h.file_priorities()?;
@@ -202,11 +222,11 @@ impl Engine{
         anyhow::bail!("peer snapshot timed out")
     }
     pub fn change_rates(&self,id:usize,l:SpeedLimits)->Result<()>{let(d,u)=rates(l)?;let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.set_download_limit(d)?;h.set_upload_limit(u)?;s.db.execute("UPDATE transfers SET down=?1,up=?2 WHERE id=?3",params![l.download_kib,l.upload_kib,id])?;Ok(())}
-    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;Ok(())}
+    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;h.prioritize_files(&expand_priorities(&info,&p)?)?;s.db.execute("UPDATE transfers SET file_priorities=?1 WHERE id=?2",params![serde_json::to_string(&p)?,id])?;s.flushed.remove(&id);s.flush_pending.remove(&id);Ok(())}
     pub fn sequential(&self,id:usize,enabled:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if enabled{h.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}else{h.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}Ok(())}
-    pub fn recheck(&self,id:usize)->Result<()>{let s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_recheck()?;Ok(())}
+    pub fn recheck(&self,id:usize)->Result<()>{let mut s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_recheck()?;s.flushed.remove(&id);s.flush_pending.remove(&id);Ok(())}
     pub fn trackers(&self,id:usize,items:Vec<(String,u8)>)->Result<()>{ensure!(!self.network.disable_trackers,"trackers disabled");let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.replace_trackers(&items.into_iter().map(|(url,tier)|Tracker{url,tier}).collect::<Vec<_>>())?;Ok(())}
-    pub async fn forget(&self,id:usize)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;self.session.remove_torrent(h,RemoveFlags::NONE)?;s.db.execute("DELETE FROM transfers WHERE id=?1",[id])?;s.handles.remove(&id);s.hashes.remove(&id);s.by_hash.retain(|_,v|*v!=id);s.unresolved.remove(&id);s.requested.remove(&id);s.peers.remove(&id);Ok(())}
+    pub async fn forget(&self,id:usize)->Result<()>{let mut s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;self.session.remove_torrent(h,RemoveFlags::NONE)?;s.db.execute("DELETE FROM transfers WHERE id=?1",[id])?;s.handles.remove(&id);s.hashes.remove(&id);s.by_hash.retain(|_,v|*v!=id);s.unresolved.remove(&id);s.flush_pending.remove(&id);s.flushed.remove(&id);s.requested.remove(&id);s.peers.remove(&id);Ok(())}
     pub async fn stop(&self){if let Ok(mut s)=self.lock(){let _=self.drain(&mut s);let _=self.request_saves(&mut s);let deadline=Instant::now()+Duration::from_secs(8);while !s.requested.is_empty()&&Instant::now()<deadline{self.session.wait_for_alert(Duration::from_millis(100));if self.drain(&mut s).is_err(){break}}}}
 }
 
