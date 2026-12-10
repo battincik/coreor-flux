@@ -1,6 +1,7 @@
 mod catalog;
 mod queue;
 mod schedule;
+mod accounts;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -24,6 +25,8 @@ struct Args {
     #[arg(long, default_value="apps/web/dist")] web: PathBuf,
     /// Incoming peer port; 0 disables the listener. Does not change web binding.
     #[arg(long, default_value_t=0)] peer_port:u16,
+    /// Explicit HTTPS origin for a local reverse proxy; setup stays local.
+    #[arg(long)] remote_origin:Option<String>,
     #[arg(long)] disable_dht:bool,
     #[arg(long)] disable_trackers:bool,
     #[arg(long)] enable_lsd:bool,
@@ -34,10 +37,11 @@ struct Args {
 struct App(Arc<Inner>);
 struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
-    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions,
-    bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], Instant>>,
+    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>,
+    bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], SessionToken>>,
     attempts: Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>,
 }
+#[derive(Clone)]struct SessionToken{user_id:i64,expires:Instant,id:String}
 type ApiResult<T> = std::result::Result<T, ErrCode>;
 struct ErrCode(StatusCode, &'static str);
 impl IntoResponse for ErrCode { fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1}))).into_response() } }
@@ -86,11 +90,29 @@ async fn set_limits(State(app):State<App>,h:HeaderMap,Json(limits):Json<SpeedLim
 async fn session_stats(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
     authorize(&app,&h)?;Ok(Json(engine(&app).await?.session_stats().map_err(internal)?))
 }
-fn authorize(app: &App, headers: &HeaderMap) -> ApiResult<()> {
+fn token_hash(headers:&HeaderMap)->ApiResult<[u8;32]>{
     let t=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).ok_or_else(denied)?;
-    let mut tokens=app.0.tokens.lock().map_err(internal)?;
-    tokens.retain(|_,until| *until>Instant::now());
-    if !tokens.contains_key(&digest(t)) {return Err(denied())} Ok(())
+    if t.len()!=64{return Err(denied())}Ok(digest(t))
+}
+fn authorize(app:&App,headers:&HeaderMap)->ApiResult<accounts::User>{
+    let hash=token_hash(headers)?;
+    let id={let mut tokens=app.0.tokens.lock().map_err(internal)?;tokens.retain(|_,s|s.expires>Instant::now());tokens.get(&hash).ok_or_else(denied)?.user_id};
+    let db=app.0.db.lock().map_err(internal)?;
+    accounts::by_id(&db,id).map_err(internal)?.filter(|u|u.enabled).ok_or_else(denied)
+}
+fn require_admin(app:&App,h:&HeaderMap)->ApiResult<accounts::User>{let u=authorize(app,h)?;if u.role!="admin"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}Ok(u)}
+fn allowed_torrent(app:&App,h:&HeaderMap,e:&Engine,id:usize)->ApiResult<accounts::User>{
+    let u=authorize(app,h)?;if u.role=="admin"{return Ok(u)}
+    let t=e.list().into_iter().find(|t|t.id==id).ok_or_else(||ErrCode(StatusCode::NOT_FOUND,"not_found"))?;
+    let db=app.0.db.lock().map_err(internal)?;
+    if accounts::owner(&db,&t.hash).map_err(internal)?!=Some(u.id){return Err(ErrCode(StatusCode::NOT_FOUND,"not_found"))}Ok(u)
+}
+fn remote_origin(raw:&str)->Result<(String,String)>{
+    let u=url::Url::parse(raw)?;
+    ensure!(u.scheme()=="https"&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.path()=="/"&&u.query().is_none()&&u.fragment().is_none(),"expected an HTTPS origin");
+    let host=u.host_str().unwrap();ensure!(matches!(u.host(),Some(url::Host::Domain(_)))&&!host.eq_ignore_ascii_case("localhost"),"expected a DNS hostname");
+    let authority=match u.port(){Some(p)=>format!("{host}:{p}"),None=>host.to_owned()};
+    Ok((authority,u.origin().ascii_serialization()))
 }
 fn throttle(app: &App) -> ApiResult<()> {
     let mut a=app.0.attempts.lock().map_err(internal)?;
@@ -101,8 +123,23 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
     let h=req.headers();
     let host=h.get(header::HOST).and_then(|v|v.to_str().ok());
     let origin=h.get(header::ORIGIN).and_then(|v|v.to_str().ok());
-    if host!=Some(app.0.host.as_str()) || origin.is_some_and(|x|x!=app.0.origin.as_str()) || ["x-forwarded-for","forwarded","cf-connecting-ip","x-forwarded-host"].iter().any(|x|h.contains_key(*x)) {
-        return (StatusCode::FORBIDDEN,"local_only").into_response();
+    let local=host==Some(app.0.host.as_str());
+    let remote=app.0.remote.as_ref().filter(|(authority,_)|host==Some(authority.as_str()));
+    let allowed_origin=if local{Some(app.0.origin.as_str())}else{remote.map(|(_,o)|o.as_str())};
+    let path=req.uri().path();
+    let is_write=!matches!(*req.method(),axum::http::Method::GET|axum::http::Method::HEAD);
+    if allowed_origin.is_none()||origin.is_some_and(|x|Some(x)!=allowed_origin)||(!local&&is_write&&origin!=allowed_origin)||(!local&&path=="/api/setup")||(local&&["x-forwarded-for","forwarded","cf-connecting-ip","x-forwarded-host"].iter().any(|x|h.contains_key(*x))){
+        return (StatusCode::FORBIDDEN,"origin_denied").into_response();
+    }
+    // Central deny-by-default authorization for every management endpoint.
+    if path.starts_with("/api/")&&!matches!(path,"/api/status"|"/api/setup"|"/api/login"){
+        let u=match authorize(&app,h){Ok(u)=>u,Err(e)=>return e.into_response()};
+        if u.role!="admin"{
+            let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke")||
+                (path=="/api/torrents"&&(!is_write||u.role=="operator"))||
+                (path.starts_with("/api/torrents/")&&(!is_write||u.role=="operator"&&path.ends_with("/pause")||u.role=="operator"&&path.ends_with("/files")||u.role=="operator"&&path.ends_with("/labels")));
+            if !allowed{return ErrCode(StatusCode::FORBIDDEN,"forbidden").into_response()}
+        }
     }
     let mut r=next.run(req).await;
     for (k,v) in [("cache-control","no-store"),("x-content-type-options","nosniff"),("x-frame-options","DENY"),("referrer-policy","no-referrer"),("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")] { r.headers_mut().insert(k,HeaderValue::from_static(v)); }
@@ -127,31 +164,46 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
         let tx=db.transaction().map_err(internal)?;
         if get_setting(&tx,"password").map_err(internal)?.is_some(){return Err(ErrCode(StatusCode::CONFLICT,"already_initialized"))}
         tx.execute("INSERT INTO settings VALUES ('password',?1),('policy',?2)",params![hash,body.policy]).map_err(internal)?;
+        accounts::create(&tx,"admin",&hash,"admin").map_err(internal)?;
         tx.commit().map_err(internal)?;
     }
     *app.0.engine.lock().await=new_engine;
     *app.0.bootstrap.lock().map_err(internal)?=None;
     Ok(Json(json!({"initialized":true})))
 }
-#[derive(Deserialize)] struct Login { password:String }
+fn default_username()->String{"admin".into()}
+#[derive(Deserialize)] struct Login { #[serde(default="default_username")] username:String,password:String }
 async fn login(State(app):State<App>,Json(body):Json<Login>)->ApiResult<Json<Value>> {
     let _gate=app.0.login_gate.lock().await;
     throttle(&app)?;
     if body.password.len()>128 {return Err(denied())}
-    let hash={let db=app.0.db.lock().map_err(internal)?;get_setting(&db,"password").map_err(internal)?.ok_or_else(denied)?};
+    let (user,hash)={let db=app.0.db.lock().map_err(internal)?;accounts::credential(&db,&body.username).map_err(internal)?.filter(|(u,_)|u.enabled).ok_or_else(denied)?};
     let valid=tokio::task::spawn_blocking(move||PasswordHash::new(&hash).ok().is_some_and(|h|Argon2::default().verify_password(body.password.as_bytes(),&h).is_ok())).await.map_err(internal)?;
     if !valid{return Err(denied())}
-    let token=secret(); let mut ts=app.0.tokens.lock().map_err(internal)?;
-    ts.retain(|_,v|*v>Instant::now()); if ts.len()>=32{return Err(ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))}
-    ts.insert(digest(&token),Instant::now()+Duration::from_secs(3600));
-    Ok(Json(json!({"token":token})))
+    let token=secret();let mut ts=app.0.tokens.lock().map_err(internal)?;
+    ts.retain(|_,v|v.expires>Instant::now());if ts.len()>=128{return Err(ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))}
+    ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret()});
+    Ok(Json(json!({"token":token,"user":user})))
 }
 async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{authorize(&app,&h)?; if let Some(t)=h.get(header::AUTHORIZATION).and_then(|x|x.to_str().ok()).and_then(|x|x.strip_prefix("Bearer ")) {app.0.tokens.lock().map_err(internal)?.remove(&digest(t));} Ok(StatusCode::NO_CONTENT)}
+async fn me(State(app):State<App>,h:HeaderMap)->ApiResult<Json<accounts::User>>{Ok(Json(authorize(&app,&h)?))}
+async fn users(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{require_admin(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(json!({"users":accounts::list(&db).map_err(internal)?}))) }
+#[derive(Deserialize)]struct NewUser{username:String,password:String,role:String}
+async fn create_user(State(app):State<App>,h:HeaderMap,Json(b):Json<NewUser>)->ApiResult<Json<Value>>{
+    require_admin(&app,&h)?;if !accounts::valid_name(&b.username)||!accounts::role_valid(&b.role)||!(12..=128).contains(&b.password.len()){return Err(invalid(()))}
+    let _g=app.0.login_gate.lock().await;
+    let hash=tokio::task::spawn_blocking(move||Argon2::default().hash_password(b.password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|())).await.map_err(internal)?.map_err(internal)?;
+    let db=app.0.db.lock().map_err(internal)?;let id=accounts::create(&db,&b.username,&hash,&b.role).map_err(invalid)?;Ok(Json(json!({"id":id})))
+}
+async fn disable_user(State(app):State<App>,h:HeaderMap,Path(id):Path<i64>)->ApiResult<StatusCode>{let u=require_admin(&app,&h)?;if u.id==id{return Err(invalid(()))}let _g=app.0.login_gate.lock().await;{let db=app.0.db.lock().map_err(internal)?;if !accounts::disable(&db,id).map_err(internal)?{return Err(invalid(()))}}app.0.tokens.lock().map_err(internal)?.retain(|_,s|s.user_id!=id);Ok(StatusCode::NO_CONTENT)}
+async fn sessions(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{let u=authorize(&app,&h)?;let current=token_hash(&h)?;let ts=app.0.tokens.lock().map_err(internal)?;let now=Instant::now();Ok(Json(json!({"sessions":ts.iter().filter(|(_,s)|s.user_id==u.id&&s.expires>now).map(|(key,s)|json!({"id":s.id,"current":*key==current,"expires_in":s.expires.saturating_duration_since(now).as_secs()})).collect::<Vec<_>>()})))}
+#[derive(Deserialize)]struct Revoke{id:String}
+async fn revoke(State(app):State<App>,h:HeaderMap,Json(b):Json<Revoke>)->ApiResult<StatusCode>{let u=authorize(&app,&h)?;app.0.tokens.lock().map_err(internal)?.retain(|_,s|s.user_id!=u.id||s.id!=b.id);Ok(StatusCode::NO_CONTENT)}
 async fn engine(app:&App)->ApiResult<Arc<Engine>>{app.0.engine.lock().await.clone().ok_or(ErrCode(StatusCode::SERVICE_UNAVAILABLE,"network_locked"))}
 async fn list(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
-    authorize(&app,&h)?;let torrents=engine(&app).await?.list();let db=app.0.db.lock().map_err(internal)?;
+    let u=authorize(&app,&h)?;let torrents=engine(&app).await?.list();let db=app.0.db.lock().map_err(internal)?;
     let queued=queue::entries(&db).map_err(internal)?;
-    let mut out=Vec::with_capacity(torrents.len());for t in torrents {let l=catalog::labels(&db,&t.hash).map_err(internal)?;let membership=queued.get(&t.hash).map(|q|json!({"priority":q.priority,"order":q.order}));let mut v=serde_json::to_value(t).map_err(internal)?;v["labels"]=json!(l);v["queue"]=json!(membership);out.push(v);}
+    let mut out=Vec::with_capacity(torrents.len());for t in torrents {if u.role!="admin"&&accounts::owner(&db,&t.hash).map_err(internal)?!=Some(u.id){continue}let l=catalog::labels(&db,&t.hash).map_err(internal)?;let membership=queued.get(&t.hash).map(|q|json!({"priority":q.priority,"order":q.order}));let mut v=serde_json::to_value(t).map_err(internal)?;v["labels"]=json!(l);v["queue"]=json!(membership);out.push(v);}
     Ok(Json(json!({"torrents":out})))
 }
 fn destination(root:&std::path::Path, folder:&str)->Result<PathBuf>{
@@ -166,20 +218,24 @@ fn destination(root:&std::path::Path, folder:&str)->Result<PathBuf>{
 }
 #[derive(Deserialize)] struct Add { magnet:Option<String>, metainfo:Option<String>, folder:String, paused:bool, #[serde(default)] limits:SpeedLimits }
 async fn add(State(app):State<App>,h:HeaderMap,Json(b):Json<Add>)->ApiResult<Json<Value>>{
-    authorize(&app,&h)?;let _gate=app.0.mutations.lock().await;let e=engine(&app).await?;
-    let path=destination(&app.0.root,&b.folder).map_err(invalid)?;
+    let u=authorize(&app,&h)?;let _gate=app.0.mutations.lock().await;let e=engine(&app).await?;
+    let root=if u.role=="admin"{app.0.root.clone()}else{destination(&app.0.root,&format!("user-{}",u.id)).map_err(invalid)?};
+    let path=destination(&root,&b.folder).map_err(invalid)?;
+    let before:std::collections::HashSet<_>=e.list().into_iter().map(|t|t.hash).collect();
     let bytes=b.metainfo.map(|s|STANDARD.decode(s)).transpose().map_err(invalid)?;
     b.limits.config().map_err(invalid)?;let id=e.add(b.magnet,bytes,path,b.paused,b.limits).await.map_err(invalid)?;
+    let t=e.list().into_iter().find(|t|t.id==id).ok_or_else(||internal(()))?;
+    if before.contains(&t.hash){allowed_torrent(&app,&h,&e,id)?;}else{let db=app.0.db.lock().map_err(internal)?;accounts::claim(&db,&t.hash,u.id).map_err(internal)?;}
     Ok(Json(json!({"id":id})))
 }
-async fn details(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{authorize(&app,&h)?;Ok(Json(engine(&app).await?.details(id).map_err(invalid)?))}
+async fn details(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;Ok(Json(e.details(id).map_err(invalid)?))}
 #[derive(Deserialize)] struct Pause{paused:bool}
-async fn pause(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Pause>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;e.pause(id,b.paused).await.map_err(invalid)?;let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&t.hash).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
+async fn pause(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Pause>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;e.pause(id,b.paused).await.map_err(invalid)?;let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&t.hash).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
 #[derive(Deserialize)] struct Selection{ids:Vec<usize>}
-async fn select(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Selection>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;engine(&app).await?.select(id,b.ids).await.map_err(invalid)?;Ok(StatusCode::NO_CONTENT)}
+async fn select(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<Selection>)->ApiResult<StatusCode>{authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;e.select(id,b.ids).await.map_err(invalid)?;Ok(StatusCode::NO_CONTENT)}
 async fn label(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):Json<catalog::Labels>)->ApiResult<StatusCode>{
     authorize(&app,&h)?;let _g=app.0.mutations.lock().await;let l=b.normalized().ok_or_else(||invalid(()))?;
-    let t=engine(&app).await?.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;
+    let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;let t=e.list().into_iter().find(|x|x.id==id).ok_or_else(||invalid(()))?;
     let db=app.0.db.lock().map_err(internal)?;catalog::save_labels(&db,&t.hash,&l).map_err(internal)?;Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct Forget{keep_history:bool}
@@ -189,7 +245,7 @@ async fn forget(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>,Json(b):J
     let hash=t.hash.clone();let snapshot=serde_json::to_value(t).map_err(internal)?;
     // Record only after successful engine removal. Disk files are never deleted here.
     e.forget(id).await.map_err(invalid)?;
-    {let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&hash).map_err(internal)?;if b.keep_history{catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}}
+    {let db=app.0.db.lock().map_err(internal)?;queue::remove(&db,&hash).map_err(internal)?;accounts::remove_owner(&db,&hash).map_err(internal)?;if b.keep_history{catalog::archive(&db,&hash,&snapshot).map_err(internal)?;}}
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]struct HistoryQuery{before:Option<i64>}
@@ -227,7 +283,7 @@ async fn create_metainfo(State(app):State<App>,h:HeaderMap,Json(body):Json<Creat
     Ok(Json(json!({"metainfo":STANDARD.encode(bytes),"hash":hash})))
 }
 async fn peers(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{
-    authorize(&app,&h)?;Ok(Json(engine(&app).await?.peers(id).map_err(invalid)?))
+    let e=engine(&app).await?;allowed_torrent(&app,&h,&e,id)?;Ok(Json(e.peers(id).map_err(invalid)?))
 }
 async fn get_queue(State(app):State<App>,h:HeaderMap)->ApiResult<Json<queue::QueueSettings>>{
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(queue::settings(&db).map_err(internal)?))
@@ -280,16 +336,18 @@ async fn main()->Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("another daemon uses this data directory")?;
     let db=Connection::open(data.join("flux.sqlite"))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-    catalog::migrate(&db)?;queue::migrate(&db)?;
+    catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
+    let remote=a.remote_origin.as_deref().map(remote_origin).transpose()?;ensure!(remote.is_none()||initialized,"complete local setup before enabling remote access");
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
+    let routes=Router::new().route("/api/status",get(status)).route("/api/me",get(me)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
-    println!("Coreor Flux: http://{host} (local development only)");
+    println!("Coreor Flux: http://{host} (loopback listener)");
+    if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}
     axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
     queue_worker.abort();let _=queue_worker.await;
     if let Some(e)=app.0.engine.lock().await.as_ref(){e.stop().await;}

@@ -23,3 +23,6 @@ Open http://127.0.0.1:9091 and enter the one-time setup code printed locally. VP
 
 ### Direct-mode startup network settings
 Optional CLI parameters: `--peer-port 51413` enables incoming TCP/uTP on the distinct torrent port (default 0, listener off); `--disable-dht`, `--disable-trackers`, `--enable-lsd`, `--ipv4-only`, `--peer-limit 200`. UPnP remains disabled. These settings are startup-only and currently have no web configuration page. DHT routing persistence is disabled to avoid upstream writing outside the app data root. VPN-required mode never starts the torrent session.
+
+### Phase 3 development access
+After completing setup locally, an administrator may start with `--remote-origin https://your-host.example` and configure a trusted reverse proxy to `http://127.0.0.1:9091`, preserving Host. The daemon always binds loopback. Non-local writes require the exact HTTPS Origin; remote setup is denied. Forwarded client-IP headers are not trusted as authentication. This is a development-only private-network integration; do not expose publicly until security gates pass. Accounts and sessions are local; the first username is `admin`.
