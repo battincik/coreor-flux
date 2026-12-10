@@ -1,5 +1,11 @@
 //! Qualification adapter for the missing mandatory V1 capabilities.
-//! Not wired to the daemon until platform, security and resume migration gates pass.
+//! The production adapter lives in flux-engine; this crate independently qualifies protocols.
+// OpenSSL static builds use Windows CryptoAPI, Event Log and User32.
+// Keep the dependency at the Rust crate boundary so downstream binaries link too.
+#[cfg(target_os="windows")]
+#[link(name="advapi32")]
+#[link(name="user32")]
+unsafe extern "system" {}
 use anyhow::{Result,ensure,Context};
 use rlibtorrent::{AddTorrentParams,CreateFlags,CreateTorrent,Session,SettingsPack,TorrentHandle,TorrentFlags,TorrentInfo,RemoveFlags,settings};
 use std::path::Path;

@@ -1,4 +1,10 @@
 //! Native libtorrent daemon backend; local SQLite stores stable IDs and resume data.
+// OpenSSL static builds use Windows CryptoAPI, Event Log and User32.
+// Keep the dependency at the Rust crate boundary so downstream binaries link too.
+#[cfg(target_os="windows")]
+#[link(name="advapi32")]
+#[link(name="user32")]
+unsafe extern "system" {}
 use super::{Torrent,SpeedLimits,NetworkOptions};
 use anyhow::{Result,Context,ensure};
 use rlibtorrent::{Session,SettingsPack,settings,AddTorrentParams,TorrentHandle,TorrentFlags,TorrentInfo,AlertKind,AlertCategory,ResumeDataFlags,RemoveFlags,Tracker};

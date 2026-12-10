@@ -6,7 +6,7 @@ pub fn migrate(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("../migrations/002_catalog.sql"))?;
     let has_event={let mut q=db.prepare("PRAGMA table_info(history)")?;let cols=q.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;cols.iter().any(|c|c=="event")};
     if !has_event{db.execute_batch("ALTER TABLE history ADD COLUMN event TEXT NOT NULL DEFAULT 'removed';")?;}
-    db.execute_batch("CREATE TABLE IF NOT EXISTS completion_markers(hash TEXT PRIMARY KEY);")
+    db.execute_batch("CREATE TABLE IF NOT EXISTS completion_markers(hash TEXT PRIMARY KEY); CREATE INDEX IF NOT EXISTS history_time_idx ON history(removed_at); CREATE INDEX IF NOT EXISTS history_event_id_idx ON history(event,id DESC);")
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Labels { pub category: String, pub tags: Vec<String> }
