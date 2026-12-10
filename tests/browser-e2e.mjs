@@ -79,7 +79,7 @@ try{
  assert.equal((await opened).status(),200);
  await page.getByRole('heading',{name:'Files & media · /existing',exact:true}).waitFor();
  // Exercise the real history export path, not just CSV formatting.
- const torrent=page.locator('article.torrent').filter({has:page.getByText('fixture.bin',{exact:true})}).first();
+ const torrent=page.getByTestId('transfer-row').filter({has:page.getByText('fixture.bin',{exact:true})});
  await torrent.getByRole('button',{name:'Remove torrent',exact:true}).click();
  const confirm=page.locator('section.panel').filter({has:page.getByRole('heading',{name:'Remove torrent',exact:true})});
  const removed=page.waitForResponse(r=>r.url().endsWith('/forget')&&r.request().method()==='POST');

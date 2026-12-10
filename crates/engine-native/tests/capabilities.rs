@@ -193,3 +193,61 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     until(||h.status().is_ok_and(|s|s.is_finished));assert_eq!(std::fs::read(dst.join("udp.bin")).unwrap(),payload);
     assert!(count.load(Ordering::Relaxed)>=2);stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
+
+// Controlled BEP 5 node: only replies to the exact generated torrent hash.
+// The native leecher discovers a real seeder exclusively through DHT, not a manual peer.
+#[test]fn dht_fixture_discovery(){
+    use rlibtorrent::{Entry,Session};
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("seed");let dst=root.path().join("dest");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let payload=bytes();let file=src.join("dht.bin");std::fs::write(&file,&payload).unwrap();
+    let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
+    let info=inspect(&meta).unwrap();let hash=info.info_hash().v1().unwrap().as_ref().to_vec();
+    let a=NativeEngine::new(&local(false)).unwrap();until(||a.port()!=0);
+    let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
+    let socket=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let address=socket.local_addr().unwrap();let mut compact=vec![127,0,0,1];compact.extend_from_slice(&a.port().to_be_bytes());
+    let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+    let hits=Arc::new(AtomicUsize::new(0));let seen=hits.clone();
+    let expected=hash.clone();
+    let worker=std::thread::spawn(move||{
+        let deadline=Instant::now()+Duration::from_secs(75);let mut buf=[0u8;4096];
+        while !signal.load(Ordering::Relaxed)&&Instant::now()<deadline{
+            let Ok((n,from))=socket.recv_from(&mut buf)else{continue};
+            let Ok(q)=Entry::decode(&buf[..n])else{continue};
+            let Some(tx)=q.get("t").cloned()else{continue};
+            let Some(kind)=q.get("q").and_then(Entry::as_str)else{continue};
+            let mut response=Entry::dict().with("id",Entry::Bytes(vec![0x42;20]));
+            if kind=="find_node"{response=response.with("nodes",Entry::Bytes(vec![]));}
+            if kind=="get_peers"{
+                response=response.with("token",Entry::string("flux-test")).with("nodes",Entry::Bytes(vec![]));
+                if q.get("a").and_then(|v|v.get("info_hash")).and_then(Entry::as_bytes)==Some(expected.as_slice()){
+                    seen.fetch_add(1,Ordering::Relaxed);
+                    response=response.with("values",Entry::List(vec![Entry::Bytes(compact.clone())]));
+                }
+            }
+            let reply=Entry::dict().with("r",response).with("t",tx).with("y",Entry::string("r")).encode();
+            let _=socket.send_to(&reply,from);
+        }
+    });
+    let mut p=transport_settings(true,false,false);
+    p.set_str(settings::strings::DHT_BOOTSTRAP_NODES,&address.to_string()).unwrap();
+    for (k,v) in [(settings::bools::ENABLE_DHT,true),(settings::bools::DHT_RESTRICT_ROUTING_IPS,false),(settings::bools::DHT_RESTRICT_SEARCH_IPS,false),(settings::bools::DHT_ENFORCE_NODE_ID,false),(settings::bools::DHT_IGNORE_DARK_INTERNET,false)]{p.set_bool(k,v).unwrap();}
+    let b=Session::new(&p).unwrap();until(||b.is_dht_running());
+    b.add_dht_node("127.0.0.1",address.port()).unwrap();
+    let mut params=rlibtorrent::AddTorrentParams::from_bytes(&meta).unwrap();
+    params.set_save_path(dst.to_str().unwrap()).unwrap();
+    params.set_flags(params.flags()&!TorrentFlags::AUTO_MANAGED&!TorrentFlags::PAUSED&!TorrentFlags::DISABLE_DHT);
+    let h=b.add_torrent(&params).unwrap();
+    let start=Instant::now();let mut last=Instant::now()-Duration::from_secs(5);
+    while !h.status().is_ok_and(|s|s.is_finished){
+        assert!(start.elapsed()<Duration::from_secs(60),"DHT-only transfer timed out");
+        if last.elapsed()>=Duration::from_secs(5){h.force_dht_announce().unwrap();last=Instant::now();}
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(hits.load(Ordering::Relaxed)>0);
+    assert_eq!(std::fs::read(dst.join("dht.bin")).unwrap(),payload);
+    stop.store(true,Ordering::Relaxed);worker.join().unwrap();
+}
