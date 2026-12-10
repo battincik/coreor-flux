@@ -5,6 +5,7 @@ mod accounts;
 mod files;
 mod remote;
 mod mfa;
+mod audit;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -139,7 +140,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
         if !h.contains_key(header::AUTHORIZATION){if path=="/api/events"{if !h.contains_key("sec-websocket-protocol"){return denied().into_response()}}else if path=="/api/files/content"{if h.contains_key("sec-websocket-protocol")||!h.contains_key(header::COOKIE){return denied().into_response()}}else{return denied().into_response()}}
         let u=match authorize(&app,h){Ok(u)=>u,Err(e)=>return e.into_response()};
         if u.role!="admin"{
-            let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke"|"/api/events"|"/api/mfa"|"/api/mfa/start"|"/api/mfa/confirm"|"/api/mfa/disable")||
+            let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke"|"/api/events"|"/api/mfa"|"/api/mfa/start"|"/api/mfa/confirm"|"/api/mfa/disable"|"/api/account/password")||
                 (path=="/api/torrents"&&(!is_write||u.role=="operator"))||
                 (matches!(path,"/api/files/list"|"/api/files/content")&&!is_write)||(path=="/api/files/mkdir"&&u.role=="operator")||
                 (path.starts_with("/api/torrents/")&&(!is_write||u.role=="operator"&&path.ends_with("/pause")||u.role=="operator"&&path.ends_with("/files")||u.role=="operator"&&path.ends_with("/labels")));
@@ -178,22 +179,46 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
 }
 fn default_username()->String{"admin".into()}
 #[derive(Deserialize)] struct Login { #[serde(default="default_username")] username:String,password:String,code:Option<String> }
+fn audit_event(app:&App,actor:Option<i64>,event:&str){if let Ok(db)=app.0.db.lock(){if audit::record(&db,actor,event).is_err(){eprintln!("Security event persistence failed");}}}
 async fn login(State(app):State<App>,h:HeaderMap,Json(body):Json<Login>)->ApiResult<Response> {
     let _gate=app.0.login_gate.lock().await;
     throttle(&app)?;
     if body.password.len()>128 {return Err(denied())}
-    let (user,hash)={let db=app.0.db.lock().map_err(internal)?;accounts::credential(&db,&body.username).map_err(internal)?.filter(|(u,_)|u.enabled).ok_or_else(denied)?};
+    let credential={let db=app.0.db.lock().map_err(internal)?;accounts::credential(&db,&body.username).map_err(internal)?.filter(|(u,_)|u.enabled)};
+    let Some((user,hash))=credential else{audit_event(&app,None,"login_failed");return Err(denied())};
     let valid=tokio::task::spawn_blocking(move||PasswordHash::new(&hash).ok().is_some_and(|h|Argon2::default().verify_password(body.password.as_bytes(),&h).is_ok())).await.map_err(internal)?;
-    if !valid{return Err(denied())}
-    {let db=app.0.db.lock().map_err(internal)?;if mfa::enabled(&db,user.id).map_err(internal)?{if body.code.is_none(){return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_required"))}if !mfa::verify(&db,user.id,body.code.as_deref()).map_err(internal)?{return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_invalid"))}}}
+    if !valid{audit_event(&app,Some(user.id),"login_failed");return Err(denied())}
+    {let db=app.0.db.lock().map_err(internal)?;if mfa::enabled(&db,user.id).map_err(internal)?{if body.code.is_none(){return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_required"))}if !mfa::verify(&db,user.id,body.code.as_deref()).map_err(internal)?{audit::record(&db,Some(user.id),"mfa_failed").map_err(internal)?;return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_invalid"))}}}
     let token=secret();let mut ts=app.0.tokens.lock().map_err(internal)?;
     ts.retain(|_,v|v.expires>Instant::now());if ts.len()>=128{return Err(ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))}
-    ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret()});
+    ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret()});drop(ts);audit_event(&app,Some(user.id),"login_success");
     let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};
     let cookie=format!("flux_media={token}; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=3600{secure}");
     let mut response=Json(json!({"token":token,"user":user})).into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&cookie).map_err(internal)?);Ok(response)
 }
-async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<Response>{authorize(&app,&h)?;let key=token_hash(&h)?;app.0.tokens.lock().map_err(internal)?.remove(&key);let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};let mut response=StatusCode::NO_CONTENT.into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&format!("flux_media=; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=0{secure}")).map_err(internal)?);Ok(response)}
+async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<Response>{let u=authorize(&app,&h)?;let key=token_hash(&h)?;app.0.tokens.lock().map_err(internal)?.remove(&key);audit_event(&app,Some(u.id),"logout");let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};let mut response=StatusCode::NO_CONTENT.into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&format!("flux_media=; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=0{secure}")).map_err(internal)?);Ok(response)}
+#[derive(Deserialize)]struct PasswordChange{current:String,new_password:String,code:Option<String>}
+async fn change_password(State(app):State<App>,h:HeaderMap,Json(b):Json<PasswordChange>)->ApiResult<StatusCode>{
+    let _g=app.0.login_gate.lock().await;let u=authorize(&app,&h)?;let current=token_hash(&h)?;
+    throttle(&app)?;
+    if b.current.len()>128||!(12..=128).contains(&b.new_password.len())||b.current==b.new_password{return Err(invalid(()))}
+    let hash={let db=app.0.db.lock().map_err(internal)?;accounts::credential(&db,&u.username).map_err(internal)?.ok_or_else(denied)?.1};
+    let next=tokio::task::spawn_blocking(move||->Result<Option<String>>{
+        if !PasswordHash::new(&hash).ok().is_some_and(|h|Argon2::default().verify_password(b.current.as_bytes(),&h).is_ok()){return Ok(None)}
+        Ok(Some(Argon2::default().hash_password(b.new_password.as_bytes(),&SaltString::generate(&mut OsRng)).map_err(|_|anyhow::anyhow!("password hashing failed"))?.to_string()))
+    }).await.map_err(internal)?.map_err(internal)?;
+    let Some(next)=next else{audit_event(&app,Some(u.id),"password_change_failed");return Err(ErrCode(StatusCode::BAD_REQUEST,"password_invalid"))};
+    {let mut db=app.0.db.lock().map_err(internal)?;let tx=db.transaction().map_err(internal)?;
+        if !mfa::verify(&tx,u.id,b.code.as_deref()).map_err(internal)?{return Err(ErrCode(StatusCode::BAD_REQUEST,"mfa_invalid"))}
+        tx.execute("UPDATE users SET password=?1 WHERE id=?2",params![next,u.id]).map_err(internal)?;
+        if u.username=="admin"{tx.execute("UPDATE settings SET value=?1 WHERE key='password'",[&next]).map_err(internal)?;}
+        tx.execute("DELETE FROM mfa_pending WHERE user_id=?1",[u.id]).map_err(internal)?;
+        audit::record(&tx,Some(u.id),"password_changed").map_err(internal)?;tx.commit().map_err(internal)?;
+    }
+    app.0.tokens.lock().map_err(internal)?.retain(|k,s|s.user_id!=u.id||*k==current);Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]struct AuditQuery{before:Option<i64>}
+async fn security_events(State(app):State<App>,h:HeaderMap,Query(q):Query<AuditQuery>)->ApiResult<Json<Value>>{require_admin(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(json!({"events":audit::list(&db,q.before.unwrap_or(i64::MAX)).map_err(internal)?})))}
 async fn me(State(app):State<App>,h:HeaderMap)->ApiResult<Json<accounts::User>>{Ok(Json(authorize(&app,&h)?))}
 async fn users(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{require_admin(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(json!({"users":accounts::list(&db).map_err(internal)?}))) }
 #[derive(Deserialize)]struct NewUser{username:String,password:String,role:String}
@@ -201,9 +226,9 @@ async fn create_user(State(app):State<App>,h:HeaderMap,Json(b):Json<NewUser>)->A
     require_admin(&app,&h)?;if !accounts::valid_name(&b.username)||!accounts::role_valid(&b.role)||!(12..=128).contains(&b.password.len()){return Err(invalid(()))}
     let _g=app.0.login_gate.lock().await;
     let hash=tokio::task::spawn_blocking(move||Argon2::default().hash_password(b.password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|())).await.map_err(internal)?.map_err(internal)?;
-    let db=app.0.db.lock().map_err(internal)?;let id=accounts::create(&db,&b.username,&hash,&b.role).map_err(invalid)?;Ok(Json(json!({"id":id})))
+    let db=app.0.db.lock().map_err(internal)?;let id=accounts::create(&db,&b.username,&hash,&b.role).map_err(invalid)?;audit::record(&db,None,"user_created").map_err(internal)?;Ok(Json(json!({"id":id})))
 }
-async fn disable_user(State(app):State<App>,h:HeaderMap,Path(id):Path<i64>)->ApiResult<StatusCode>{let u=require_admin(&app,&h)?;if u.id==id{return Err(invalid(()))}let _g=app.0.login_gate.lock().await;{let db=app.0.db.lock().map_err(internal)?;if !accounts::disable(&db,id).map_err(internal)?{return Err(invalid(()))}}app.0.tokens.lock().map_err(internal)?.retain(|_,s|s.user_id!=id);Ok(StatusCode::NO_CONTENT)}
+async fn disable_user(State(app):State<App>,h:HeaderMap,Path(id):Path<i64>)->ApiResult<StatusCode>{let u=require_admin(&app,&h)?;if u.id==id{return Err(invalid(()))}let _g=app.0.login_gate.lock().await;{let db=app.0.db.lock().map_err(internal)?;if !accounts::disable(&db,id).map_err(internal)?{return Err(invalid(()))}}app.0.tokens.lock().map_err(internal)?.retain(|_,s|s.user_id!=id);audit_event(&app,Some(u.id),"user_disabled");Ok(StatusCode::NO_CONTENT)}
 async fn sessions(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{let u=authorize(&app,&h)?;let current=token_hash(&h)?;let ts=app.0.tokens.lock().map_err(internal)?;let now=Instant::now();Ok(Json(json!({"sessions":ts.iter().filter(|(_,s)|s.user_id==u.id&&s.expires>now).map(|(key,s)|json!({"id":s.id,"current":*key==current,"expires_in":s.expires.saturating_duration_since(now).as_secs()})).collect::<Vec<_>>()})))}
 #[derive(Deserialize)]struct Revoke{id:String}
 async fn revoke(State(app):State<App>,h:HeaderMap,Json(b):Json<Revoke>)->ApiResult<StatusCode>{let u=authorize(&app,&h)?;app.0.tokens.lock().map_err(internal)?.retain(|_,s|s.user_id!=u.id||s.id!=b.id);Ok(StatusCode::NO_CONTENT)}
@@ -417,7 +442,7 @@ async fn main()->Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("another daemon uses this data directory")?;
     let db=Connection::open(data.join("flux.sqlite"))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-    catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;mfa::migrate(&db)?;
+    catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;mfa::migrate(&db)?;audit::migrate(&db)?;
     let backend=if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"};
     let previous=get_setting(&db,"engine_backend")?;
     if let Some(ref v)=previous{ensure!(v==backend,"use a separate data directory for each engine; automatic migration is not enabled");}else if backend=="libtorrent"{ensure!(get_setting(&db,"password")?.is_none(),"native engine requires a new data directory until migration is supported");}
@@ -431,7 +456,7 @@ async fn main()->Result<()> {
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
     let routes=Router::new();
     #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
-    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/account/password",post(change_password)).route("/api/security/events",get(security_events)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
     if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}

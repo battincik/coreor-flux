@@ -267,6 +267,10 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/mfa/disable",{"password":password,"code":codes[1]},new)[0],204)
                     self.assertEqual(req("/me",token=token)[0],401)
                     self.assertEqual(req("/mfa",token=new)[1]["enabled"],False)
+                    # The global login limiter allows five requests per minute; exercise password change in the fresh process below.
+                    status,events,_=req("/security/events",token=new);self.assertEqual(status,200)
+                    self.assertIn("login_success",[e["event"] for e in events["events"]])
+                    self.assertIn("mfa_failed",[e["event"] for e in events["events"]])
                 finally:p.terminate();p.wait(timeout=10)
                 p=subprocess.Popen(cmd+["--remote-origin","https://flux.example.test"],stdout=log,stderr=log)
                 try:
@@ -277,6 +281,9 @@ class Smoke(unittest.TestCase):
                     status,body,headers=req("/login",{"password":password},headers=same);self.assertEqual(status,200);self.assertIn("Secure",headers["Set-Cookie"]);new=body["token"]
                     self.assertEqual(req("/me",token=new,headers=host)[0],200)
                     self.assertEqual(req("/logout",{},new,host)[0],403)
+                    self.assertEqual(req("/account/password",{"current":password,"new_password":"new-password-test-456"},new,same)[0],204)
+                    self.assertIn("password_changed",[e["event"] for e in req("/security/events",token=new,headers=host)[1]["events"]])
                     self.assertEqual(req("/logout",{},new,same)[0],204)
+                    self.assertEqual(req("/login",{"password":"new-password-test-456"},headers=same)[0],200)
                 finally:p.terminate();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()
