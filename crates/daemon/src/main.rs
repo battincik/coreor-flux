@@ -28,7 +28,7 @@ struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
     root: PathBuf, state: PathBuf, origin: String, host: String,
     bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], Instant>>,
-    attempts: Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>,
+    attempts: Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>,
 }
 type ApiResult<T> = std::result::Result<T, ErrCode>;
 struct ErrCode(StatusCode, &'static str);
@@ -171,6 +171,38 @@ async fn history(State(app):State<App>,h:HeaderMap,Query(q):Query<HistoryQuery>)
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;let rows=catalog::history(&db,q.before.unwrap_or(i64::MAX)).map_err(internal)?;Ok(Json(json!({"history":rows})))
 }
 async fn clear_history(State(app):State<App>,h:HeaderMap)->ApiResult<StatusCode>{authorize(&app,&h)?;app.0.db.lock().map_err(internal)?.execute("DELETE FROM history",[]).map_err(internal)?;Ok(StatusCode::NO_CONTENT)}
+fn allowed_source(root:&std::path::Path, relative:&str)->Result<PathBuf>{
+    use std::path::Component;
+    ensure!(!relative.is_empty()&&relative.len()<=4096&&!relative.contains('\\'),"invalid source");
+    let mut p=root.to_owned();
+    for component in std::path::Path::new(relative).components(){
+        let Component::Normal(name)=component else{anyhow::bail!("invalid component")};
+        ensure!(!name.to_string_lossy().contains(':'),"invalid component");
+        p.push(name);
+        let meta=std::fs::symlink_metadata(&p)?;
+        ensure!(!meta.file_type().is_symlink(),"symlink is not allowed");
+    }
+    let p=p.canonicalize()?;ensure!(p.starts_with(root)&&p.is_file(),"not an allowed file");Ok(p)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateMetainfo{source:String,trackers:Vec<String>,piece_length:u32}
+async fn create_metainfo(State(app):State<App>,h:HeaderMap,Json(body):Json<CreateMetainfo>)->ApiResult<Json<Value>>{
+    authorize(&app,&h)?;
+    if body.trackers.len()>32{return Err(invalid(()))}
+    for raw in &body.trackers{
+        if raw.len()>2048{return Err(invalid(()))}
+        let u=url::Url::parse(raw).map_err(invalid)?;
+        if !matches!(u.scheme(),"http"|"https"|"udp")||u.host().is_none()||!u.username().is_empty()||u.password().is_some()||u.fragment().is_some(){return Err(invalid(()))}
+    }
+    let _g=app.0.creation.try_lock().map_err(|_|ErrCode(StatusCode::CONFLICT,"creation_busy"))?;
+    let path=allowed_source(&app.0.root,&body.source).map_err(invalid)?;
+    let (bytes,hash)=flux_engine::create_single_file(&path,body.trackers,body.piece_length).await.map_err(invalid)?;
+    Ok(Json(json!({"metainfo":STANDARD.encode(bytes),"hash":hash})))
+}
+async fn peers(State(app):State<App>,h:HeaderMap,Path(id):Path<usize>)->ApiResult<Json<Value>>{
+    authorize(&app,&h)?;Ok(Json(engine(&app).await?.peers(id).map_err(invalid)?))
+}
 async fn get_queue(State(app):State<App>,h:HeaderMap)->ApiResult<Json<queue::QueueSettings>>{
     authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(queue::settings(&db).map_err(internal)?))
 }
@@ -210,8 +242,8 @@ async fn main()->Result<()> {
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),read_limits(&db)?).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
+    let routes=Router::new().route("/api/status",get(status)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);loop{tick.tick().await;let _=queue_tick(&worker_app).await;}});
     println!("Coreor Flux: http://{host} (local development only)");
     axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
@@ -222,6 +254,7 @@ async fn main()->Result<()> {
 #[cfg(test)] mod tests {
     use super::*;
     #[test]fn rejects_escape(){let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();for p in ["..","../x","a/b","a\\b","/tmp","C:evil","CON"]{assert!(destination(&root,p).is_err());}assert!(destination(&root,"linux").unwrap().is_dir());}
+    #[test]fn source_boundary(){let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();std::fs::write(root.join("fixture.bin"),b"hello").unwrap();assert!(allowed_source(&root,"fixture.bin").is_ok());for s in ["../fixture.bin","/etc/passwd","C:/Windows",""]{assert!(allowed_source(&root,s).is_err());}}
     #[test]fn secret_size(){assert_eq!(secret().len(),64);assert_ne!(secret(),secret());}
     #[cfg(unix)] #[test]fn rejects_symlink(){let d=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();std::os::unix::fs::symlink(out.path(),root.join("escape")).unwrap();assert!(destination(&root,"escape").is_err());}
 }

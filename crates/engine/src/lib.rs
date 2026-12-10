@@ -81,6 +81,12 @@ impl Engine {
         self.0.update_only_files(&t, &ids.into_iter().collect::<HashSet<_>>()).await?;
         Ok(())
     }
+    pub fn peers(&self, id:usize) -> Result<serde_json::Value> {
+        let t=self.0.get(id.into()).context("torrent not found")?;
+        let api=librqbit::Api::new(self.0.clone(),None);
+        if t.is_paused() {return Ok(serde_json::json!({"peers":{}}))}
+        Ok(serde_json::to_value(api.api_peer_stats(id.into(),librqbit::http_api_types::PeerStatsFilter::default())?)?)
+    }
     pub fn details(&self, id: usize) -> Result<serde_json::Value> {
         let t = self.0.get(id.into()).context("torrent not found")?;
         let api = librqbit::Api::new(self.0.clone(), None);
@@ -96,4 +102,25 @@ impl Engine {
     #[test] fn units_and_unlimited() {let c=SpeedLimits{download_kib:1024,upload_kib:0}.config().unwrap();assert_eq!(c.download_bps.unwrap().get(),1_048_576);assert_eq!(c.upload_bps,None);}
     #[test] fn boundaries() {for n in [1,63,4_194_304,u32::MAX]{assert!(SpeedLimits{download_kib:n,upload_kib:0}.config().is_err());}for n in [64,4_194_303]{assert!(SpeedLimits{download_kib:n,upload_kib:n}.config().is_ok());}}
     #[test] fn rejects_partial_config(){assert!(serde_json::from_str::<SpeedLimits>("{\"download_kib\":0}").is_err());}
+}
+
+/// Create a V1 metainfo file without starting or announcing a torrent.
+pub async fn create_single_file(path:&std::path::Path,trackers:Vec<String>,piece_length:u32)->Result<(Vec<u8>,String)>{
+    ensure!((16*1024..=16*1024*1024).contains(&piece_length)&&piece_length.is_power_of_two(),"invalid piece size");
+    let m=std::fs::metadata(path)?;
+    ensure!(m.is_file()&&m.len()>0&&m.len().div_ceil(piece_length as u64)<=100_000,"unsupported file or metadata size");
+    let spawner=librqbit::spawn_utils::BlockingSpawner::new(1);
+    let result=librqbit::create_torrent(path,librqbit::CreateTorrentOptions{trackers,piece_length:Some(piece_length),..Default::default()},&spawner).await?;
+    let bytes=result.as_bytes()?.to_vec();
+    ensure!(bytes.len()<=4*1024*1024,"metadata too large");
+    Ok((bytes,result.info_hash().as_string()))
+}
+#[cfg(test)] mod creation_tests {
+    use super::*;
+    #[tokio::test(flavor="multi_thread",worker_threads=2)] async fn create_valid_torrent(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("fixture.bin");std::fs::write(&path,b"hello").unwrap();
+        let (bytes,hash)=create_single_file(&path,vec![],16384).await.unwrap();
+        assert_eq!(hash.len(),40);assert!(bytes.windows(20).any(|x|x==[0xaa,0xf4,0xc6,0x1d,0xdc,0xc5,0xe8,0xa2,0xda,0xbe,0xde,0x0f,0x3b,0x48,0x2c,0xd9,0xae,0xa9,0x43,0x4d]));
+        assert!(create_single_file(&path,vec![],0).await.is_err());
+    }
 }

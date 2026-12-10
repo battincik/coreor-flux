@@ -50,6 +50,16 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/settings/queue",{"max_downloads":10001,"max_seeds":1},token)[0],400)
                     self.assertEqual(req("/settings/queue",{"max_downloads":2,"max_seeds":4},token),(200,{"max_downloads":2,"max_seeds":4}))
                     self.assertEqual(req("/torrents/1/queue",{"priority":0},token)[0],503)
+                    self.assertEqual(req("/torrents/1/peers",token=token)[0],503)
+                    (root/"downloads"/"fixture.bin").write_bytes(b"hello")
+                    args={"source":"fixture.bin","trackers":[],"piece_length":16384}
+                    self.assertEqual(req("/metainfo/create",args)[0],401)
+                    self.assertEqual(req("/metainfo/create",{**args,"source":"../data/flux.sqlite"},token)[0],400)
+                    self.assertEqual(req("/metainfo/create",{**args,"trackers":["file:///etc/passwd"]},token)[0],400)
+                    status,result=req("/metainfo/create",args,token)
+                    self.assertEqual(status,200)
+                    import base64
+                    self.assertIn(bytes.fromhex("aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"),base64.b64decode(result["metainfo"]))
                     self.assertEqual(req("/logout",{},token)[0],204)
                     self.assertEqual(req("/history",token=token)[0],401)
                 finally:
