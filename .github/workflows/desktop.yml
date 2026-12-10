@@ -60,12 +60,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build daemon and web assets
+      - name: Build daemon
         timeout-minutes: 12
-        run: |
-          cargo build -p fluxd
-          npm --prefix apps/web install --no-audit --no-fund
-          npm --prefix apps/web run build
+        run: cargo build -p fluxd
+      - name: Install web dependencies
+        working-directory: apps/web
+        timeout-minutes: 4
+        run: npm install --no-audit --no-fund
+      - name: Build web assets
+        working-directory: apps/web
+        timeout-minutes: 3
+        run: npm run build
       - if: runner.os == 'Linux'
         name: Real Linux window lifecycle and autostart qualification
         timeout-minutes: 3
