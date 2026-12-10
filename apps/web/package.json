@@ -1,1 +1,23 @@
-{"name":"coreor-flux-web","private":true,"version":"0.1.0","type":"module","scripts":{"build":"tsc --noEmit && vite build","dev":"vite --host 127.0.0.1","test":"node --test src/filters.test.mjs"},"dependencies":{"react":"^19.1.0","react-dom":"^19.1.0"},"devDependencies":{"@types/react":"^19.1.0","@types/react-dom":"^19.1.0","typescript":"^5.9.0","vite":"^7.0.0"}}
+{
+  "name": "coreor-flux-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite --host 127.0.0.1",
+    "test": "node --test src/filters.test.mjs",
+    "test:e2e": "node ../../tests/browser-e2e.mjs"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0",
+    "@playwright/test": "1.56.1"
+  }
+}

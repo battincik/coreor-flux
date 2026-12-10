@@ -10,5 +10,6 @@ tauri = { version = "2", features = ["tray-icon"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 url = "2"
+tauri-plugin-autostart = "2"
 
 [workspace]

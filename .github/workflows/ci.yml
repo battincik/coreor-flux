@@ -40,6 +40,19 @@ jobs:
           export FLUX_TEST_FFMPEG="$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
           "$FLUX_TEST_FFMPEG" -version
           python -u tests/smoke.py Smoke.test_real_ffmpeg_stream
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: runner.os == 'Linux'
+        name: Browser end-to-end qualification
+        timeout-minutes: 8
+        run: |
+          npm --prefix apps/web install --no-audit --no-fund
+          npm --prefix apps/web run build
+          cd apps/web
+          npx playwright install --with-deps chromium
+          npm run test:e2e
   web:
     runs-on: ubuntu-latest
     defaults:
