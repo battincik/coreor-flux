@@ -4,3 +4,5 @@ Phase 2 implemented slice: persisted categories/tags keyed by info hash, optiona
 
 ## 2026-12-10: Phase 2 speed configuration
 Previous commit 3e3be92 passed all existing CI jobs (run 48588588300), including local BitTorrent fixture and daemon smoke. New global KiB/s limits use the engine's actual session limiter, persist in SQLite and are applied on startup before session restoration. Zero is unlimited; nonzero range is 64–4,194,303 KiB/s. Added authenticated session statistics endpoint and localized speed settings form. New unit and smoke tests are pending CI; actual throughput measurement, per-torrent limits, priority and queue still pending. No claim of complete Phase 2.
+
+Live frontend now uses the actual engine session stats and individual torrent live stats (MiB/s, ETA, session ratio, TCP/uTP/SOCKS peers); unknown values are not simulated. Error and initializing filters distinguish those states. Uses existing polling; WebSocket and historical chart aggregation remain open.
