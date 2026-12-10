@@ -109,17 +109,36 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Native prerequisites
-        timeout-minutes: 5
+        timeout-minutes: 8
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          for p in cmake ninja boost openssl@3; do brew list --versions "$p" >/dev/null || brew install "$p"; done
+          for p in cmake ninja openssl@3; do brew list --versions "$p" >/dev/null || brew install "$p"; done
+          openssl_root="$(brew --prefix openssl@3)"
+          test -f "$openssl_root/include/openssl/ssl.h"
+          echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
+          if [ "$(uname -m)" = x86_64 ]; then
+            # libtorrent uses Boost headers. Avoid unsupported Intel Homebrew builds.
+            archive="$RUNNER_TEMP/boost_1_89_0.tar.gz"
+            curl --fail --location --retry 2 --max-time 180 -o "$archive" https://archives.boost.io/release/1.89.0/source/boost_1_89_0.tar.gz
+            echo "9de758db755e8330a01d995b0a24d09798048400ac25c03fc5ea9be364b13c93  $archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$RUNNER_TEMP" boost_1_89_0/boost
+            boost_root="$RUNNER_TEMP/boost_1_89_0"
+          else
+            brew list --versions boost >/dev/null || brew install boost
+            boost_root="$(brew --prefix boost)"
+          fi
+          test -f "$boost_root/boost/version.hpp" || test -f "$boost_root/include/boost/version.hpp"
+          echo "BOOST_ROOT=$boost_root" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$boost_root;$openssl_root" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target/native
-          key: native-macos-v1-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
-          restore-keys: native-macos-v1-${{ runner.arch }}-
+          key: native-macos-v2-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: native-macos-v2-${{ runner.arch }}-
       - name: Compile and run native qualification
         timeout-minutes: 15
         run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
