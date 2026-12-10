@@ -55,7 +55,7 @@ impl Engine{
                 let folder=PathBuf::from(folder).canonicalize()?;
                 ensure!(folder.starts_with(&root),"stored download path is outside root");
                 let mut a=match resume{Some(b)=>AddTorrentParams::from_resume_data(&b)?,None=>source_params(magnet,meta)?};
-                let info=a.info_hash();let hash_matches=info.v1().is_some_and(|v|hex(&v)==hash)||info.v2().is_some_and(|v|hex(&v)==hash);ensure!(hash_matches,"resume hash mismatch");
+                let info=a.info_hash();let hash_matches=info.v1().is_some_and(|v|hex(v.as_ref())==hash)||info.v2().is_some_and(|v|hex(v.as_ref())==hash);ensure!(hash_matches,"resume hash mismatch");
                 configure(&mut a,&folder,paused,SpeedLimits{download_kib:down,upload_kib:up},network)?;
                 handles.insert(id,session.add_torrent(&a)?);hashes.insert(id,hash);
             }

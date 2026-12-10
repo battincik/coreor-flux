@@ -2,8 +2,10 @@ name: Development checks
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [v1]
+  workflow_dispatch:
+concurrency:
+  group: development-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -16,6 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo test --workspace
       - run: cargo check --workspace --all-targets
       - uses: actions/setup-python@v5
