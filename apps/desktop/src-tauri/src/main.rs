@@ -67,7 +67,14 @@ fn startup_args(args:&Args)->Result<Vec<String>>{
         if let Some(path)=path{
             let absolute=path.canonicalize()?;
             let value=absolute.to_str().context("autostart requires UTF-8 paths")?;
-            ensure!(!value.chars().any(|c|c.is_control()||matches!(c,'"'|'\''|'
+            ensure!(!value.chars().any(|c|c.is_control()||[34u32,39,36,37,33,38,124,60,62,96,59].contains(&(c as u32))),"unsupported startup path");
+            result.extend([flag.to_owned(),value.to_owned()]);
+        }
+    }
+    if args.keep_daemon{result.push("--keep-daemon".into());}
+    Ok(result)
+}
+fn main()->Result<()>{
     let args=Args::parse();let state=launch(&args)?;let url=format!("http://127.0.0.1:{}",args.port);
     let allowed:url::Url=url.parse()?;let hidden=args.start_hidden;
     let startup=startup_args(&args);let registration_allowed=startup.is_ok();
@@ -88,37 +95,6 @@ fn startup_args(args:&Args)->Result<Vec<String>>{
                     if let Err(err)=result{eprintln!("Autostart change failed: {err}");}
                     let _=auto_item.set_checked(manager.is_enabled().unwrap_or(false));
                 },
-                "show"=>{if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}},
-                "quit"=>app.exit(0),_=>{}
-            });
-            if let Some(icon)=app.default_window_icon(){tray=tray.icon(icon.clone());}
-            tray.build(app)?;
-            Ok(())
-        })
-        .on_window_event(|window,event|{if let WindowEvent::CloseRequested{api,..}=event{api.prevent_close();let _=window.hide();}})
-        .build(tauri::generate_context!())?;
-    app.run(|handle,event|{if matches!(event,RunEvent::Exit){handle.state::<Managed>().stop();}});
-    Ok(())
-}
-|'%'|'!'|'&'|'|'|'<'|'>'|'\x60'|';')),"unsupported startup path");
-            result.extend([flag.to_owned(),value.to_owned()]);
-        }
-    }
-    if args.keep_daemon{result.push("--keep-daemon".into());}
-    Ok(result)
-}
-fn main()->Result<()>{
-    let args=Args::parse();let state=launch(&args)?;let url=format!("http://127.0.0.1:{}",args.port);
-    let allowed:url::Url=url.parse()?;
-    let app=tauri::Builder::default().manage(state)
-        .setup(move|app|{
-            let origin=allowed.origin();
-            WebviewWindowBuilder::new(app,"main",WebviewUrl::External(allowed.clone())).title("Coreor Flux").inner_size(1200.,800.).min_inner_size(360.,480.)
-                .on_navigation(move|u|u.origin()==origin).build()?;
-            let show=MenuItem::with_id(app,"show","Open Coreor Flux",true,None::<&str>)?;
-            let quit=MenuItem::with_id(app,"quit","Exit",true,None::<&str>)?;
-            let menu=Menu::with_items(app,&[&show,&quit])?;
-            let mut tray=TrayIconBuilder::new().menu(&menu).tooltip("Coreor Flux").on_menu_event(|app,event|match event.id().as_ref(){
                 "show"=>{if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}},
                 "quit"=>app.exit(0),_=>{}
             });
