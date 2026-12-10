@@ -275,7 +275,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let worker=std::thread::spawn(move||->std::io::Result<()>{
         let start=Instant::now();
         let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,Err(_) if start.elapsed()<Duration::from_secs(45)=>std::thread::sleep(Duration::from_millis(20)),Err(e)=>return Err(e)}};
-        socket.set_nodelay(true)?;socket.set_read_timeout(Some(Duration::from_secs(10)))?;socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_nonblocking(false)?;socket.set_nodelay(true)?;socket.set_read_timeout(Some(Duration::from_secs(10)))?;socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut handshake=[0u8;68];socket.read_exact(&mut handshake)?;
         assert_eq!(&handshake[28..48],hash.as_slice());assert_ne!(handshake[25]&0x10,0,"BEP 10 handshake missing");
         let mut response=handshake;response[20..28].fill(0);response[25]=0x10;response[48..68].copy_from_slice(b"-FX0100-PEXFIXTURE12");socket.write_all(&response)?;
@@ -308,7 +308,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let deadline=Instant::now()+Duration::from_secs(60);
     while !h.status().is_ok_and(|s|s.is_finished){
         assert!(Instant::now()<deadline,"PEX-only transfer timed out; extension sent={}, native status={:?}",sent.load(Ordering::Relaxed),h.status().map(|s|(s.num_peers,s.total_wanted_done,s.error_code)));
-        assert!(!worker.is_finished(),"PEX relay exited before transfer completion");
+        if worker.is_finished(){panic!("PEX relay exited before transfer completion: {:?}",worker.join());}
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(sent.load(Ordering::Relaxed));b.flush(&h).unwrap();verify_bytes(&dst.join("pex.bin"),&payload);

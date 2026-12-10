@@ -100,7 +100,8 @@ try{
    if(format==='JSON'){const rows=JSON.parse(content);assert.equal(rows.length,1);assert.equal(rows[0].snapshot.name,'fixture.bin');assert.equal(rows[0].event,'removed')}
    else{assert.ok(content.startsWith('id,hash,event,name,at,bytes'));assert.ok(content.includes('"fixture.bin"'));assert.ok(content.includes('"removed"'))}
  }
- await history.getByRole('button',{name:'Cancel',exact:true}).click();
+ await history.getByRole('button',{name:'Close',exact:true}).click();
+ await history.waitFor({state:'hidden'});
  console.log('PASS filtered history JSON/CSV export');
  await page.setViewportSize({width:390,height:844});
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),'mobile horizontal overflow');
