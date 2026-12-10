@@ -20,3 +20,6 @@ Open http://127.0.0.1:9091 and enter the one-time setup code printed locally. VP
 - [Six phases](docs/PHASES.md)
 - [Verification](docs/VALIDATION.md)
 - [Security](SECURITY.md)
+
+### Direct-mode startup network settings
+Optional CLI parameters: `--peer-port 51413` enables incoming TCP/uTP on the distinct torrent port (default 0, listener off); `--disable-dht`, `--disable-trackers`, `--enable-lsd`, `--ipv4-only`, `--peer-limit 200`. UPnP remains disabled. These settings are startup-only and currently have no web configuration page. DHT routing persistence is disabled to avoid upstream writing outside the app data root. VPN-required mode never starts the torrent session.

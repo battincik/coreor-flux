@@ -76,4 +76,76 @@ class Smoke(unittest.TestCase):
             with closing(sqlite3.connect(root/"data"/"flux.sqlite")) as db:
                 stored=db.execute("SELECT value FROM settings WHERE key='speed_limits'").fetchone()
                 self.assertEqual(json.loads(stored[0]),{"download_kib":1024,"upload_kib":256})
+    def test_direct_queue_catalog_and_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
+            binary=pathlib.Path("target/debug/fluxd"+(".exe" if os.name=="nt" else "")).resolve()
+            cmd=[str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--disable-dht","--disable-trackers"]
+            password="test-password-only-123"
+            def req(path, body=None, token=None):
+                h={}
+                if token: h["Authorization"]="Bearer "+token
+                if body is not None: h["Content-Type"]="application/json"
+                request=urllib.request.Request(f"http://127.0.0.1:{port}/api"+path,data=None if body is None else json.dumps(body).encode(),headers=h)
+                try:
+                    with urllib.request.urlopen(request,timeout=15) as res:
+                        b=res.read();return res.status,json.loads(b) if b else None
+                except urllib.error.HTTPError as e:return e.code,None
+            def ready(p):
+                for _ in range(150):
+                    if p.poll() is not None:self.fail("Daemon terminated")
+                    try:
+                        if req("/status")[0]==200:return
+                    except OSError:pass
+                    time.sleep(.1)
+                self.fail("Daemon not ready")
+            def until(token,predicate):
+                for _ in range(150):
+                    status,result=req("/torrents",token=token)
+                    self.assertEqual(status,200)
+                    for row in result["torrents"]:
+                        if predicate(row):return row
+                    time.sleep(.1)
+                self.fail("Expected torrent state not reached")
+            with open(root/"direct.log","w+") as log:
+                p=subprocess.Popen(cmd,stdout=log,stderr=log)
+                try:
+                    ready(p);log.seek(0);code=re.search(r"Local setup code \(one time\): ([a-f0-9]{64})",log.read()).group(1)
+                    self.assertEqual(req("/setup",{"code":code,"password":password,"policy":"direct"})[0],200)
+                    status,result=req("/login",{"password":password});self.assertEqual(status,200);token=result["token"]
+                    (root/"downloads"/"fixture.bin").write_bytes(b"hello")
+                    status,meta=req("/metainfo/create",{"source":"fixture.bin","trackers":[],"piece_length":16384},token);self.assertEqual(status,200)
+                    status,added=req("/torrents",{"magnet":None,"metainfo":meta["metainfo"],"folder":"queue-test","paused":True,"limits":{"download_kib":1024,"upload_kib":256}},token);self.assertEqual(status,200)
+                    tid=added["id"];path=f"/torrents/{tid}"
+                    until(token,lambda t:t["hash"]==meta["hash"] and t["paused"] and t["stats"]["state"]=="paused")
+                    self.assertEqual(req(path+"/labels",{"category":"ISO","tags":["linux","linux"]},token)[0],204)
+                    self.assertEqual(req(path+"/files",{"ids":[0]},token)[0],204)
+                    self.assertEqual(req(path+"/queue",{"priority":8},token)[0],204)
+                    until(token,lambda t:t["id"]==tid and not t["paused"] and t["queue"] and t["queue"]["priority"]==8)
+                    self.assertEqual(req(path+"/pause",{"paused":True},token)[0],204)
+                    until(token,lambda t:t["id"]==tid and t["paused"] and t["queue"] is None)
+                    self.assertEqual(req("/settings/speed",{"download_kib":2048,"upload_kib":512},token)[0],200)
+                    self.assertEqual(req("/session/stats",token=token)[0],200)
+                    # Allow periodic persistence to finish before simulating process restart.
+                    time.sleep(2)
+                finally:
+                    p.terminate();p.wait(timeout=10)
+                p=subprocess.Popen(cmd,stdout=log,stderr=log)
+                try:
+                    ready(p)
+                    status,result=req("/login",{"password":password});self.assertEqual(status,200);token=result["token"]
+                    row=until(token,lambda t:t["hash"]==meta["hash"] and t["paused"] and t["stats"]["state"]=="paused")
+                    self.assertEqual(row["labels"],{"category":"ISO","tags":["linux"]})
+                    self.assertEqual(req("/settings/speed",token=token),(200,{"download_kib":2048,"upload_kib":512}))
+                    self.assertEqual(req(f"/torrents/{row['id']}/forget",{"keep_history":True},token)[0],204)
+                    self.assertEqual(req("/torrents",token=token),(200,{"torrents":[]}))
+                    status,result=req("/history",token=token);self.assertEqual(status,200);self.assertEqual(len(result["history"]),1)
+                    self.assertEqual(result["history"][0]["hash"],meta["hash"])
+                    self.assertEqual((root/"downloads"/"fixture.bin").read_bytes(),b"hello")
+                    self.assertEqual(req("/history/clear",{},token)[0],204)
+                    self.assertEqual(req("/history",token=token),(200,{"history":[]}))
+                finally:
+                    p.terminate();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()

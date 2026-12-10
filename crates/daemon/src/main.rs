@@ -6,7 +6,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
-use flux_engine::{Engine, SpeedLimits};
+use flux_engine::{Engine, SpeedLimits, NetworkOptions};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -22,12 +22,19 @@ struct Args {
     #[arg(long, default_value="data")] data: PathBuf,
     #[arg(long)] downloads: PathBuf,
     #[arg(long, default_value="apps/web/dist")] web: PathBuf,
+    /// Incoming peer port; 0 disables the listener. Does not change web binding.
+    #[arg(long, default_value_t=0)] peer_port:u16,
+    #[arg(long)] disable_dht:bool,
+    #[arg(long)] disable_trackers:bool,
+    #[arg(long)] enable_lsd:bool,
+    #[arg(long)] ipv4_only:bool,
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1..=10000))] peer_limit:Option<u16>,
 }
 #[derive(Clone)]
 struct App(Arc<Inner>);
 struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
-    root: PathBuf, state: PathBuf, origin: String, host: String,
+    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions,
     bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], Instant>>,
     attempts: Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>,
 }
@@ -114,7 +121,7 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
     if !(12..=128).contains(&body.password.len()) || !matches!(body.policy.as_str(),"direct"|"vpn_required") {return Err(invalid(()))}
     let password=body.password;
     let hash=tokio::task::spawn_blocking(move || Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|())).await.map_err(internal)?.map_err(internal)?;
-    let new_engine=if body.policy=="direct"{Some(Arc::new(Engine::open(app.0.root.clone(),app.0.state.clone(),SpeedLimits::default()).await.map_err(internal)?))}else{None};
+    let new_engine=if body.policy=="direct"{Some(Arc::new(Engine::open(app.0.root.clone(),app.0.state.clone(),SpeedLimits::default(),app.0.network).await.map_err(internal)?))}else{None};
     {
         let mut db=app.0.db.lock().map_err(internal)?;
         let tx=db.transaction().map_err(internal)?;
@@ -263,7 +270,8 @@ async fn queue_tick(app:&App,clock:&mut queue::SeedClock)->anyhow::Result<()>{
 }
 #[tokio::main]
 async fn main()->Result<()> {
-    let a=Args::parse();ensure!(a.port>0,"invalid port");
+    let a=Args::parse();ensure!(a.port>0&&a.port!=a.peer_port,"web and peer ports must be distinct");
+    let network=NetworkOptions{peer_port:a.peer_port,disable_dht:a.disable_dht,disable_trackers:a.disable_trackers,enable_lsd:a.enable_lsd,ipv4_only:a.ipv4_only,peer_limit:a.peer_limit.map(usize::from)};
     std::fs::create_dir_all(&a.data)?;std::fs::create_dir_all(&a.downloads)?;
     let data=a.data.canonicalize()?;let root=a.downloads.canonicalize()?;
     ensure!(!data.starts_with(&root) && !root.starts_with(&data),"data and downloads must be separate");
@@ -276,9 +284,9 @@ async fn main()->Result<()> {
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
-    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?).await?))}else{None};
+    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(())}));
     let routes=Router::new().route("/api/status",get(status)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (local development only)");

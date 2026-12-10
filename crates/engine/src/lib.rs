@@ -31,17 +31,26 @@ impl SpeedLimits {
         Ok(LimitsConfig{download_bps:rate(self.download_kib)?,upload_bps:rate(self.upload_kib)?})
     }
 }
+#[derive(Clone,Copy,Debug)]
+pub struct NetworkOptions{
+    pub peer_port:u16,pub disable_dht:bool,pub disable_trackers:bool,
+    pub enable_lsd:bool,pub ipv4_only:bool,pub peer_limit:Option<usize>,
+}
 pub struct Engine(Arc<Session>);
 impl Engine {
-    pub async fn open(root: PathBuf, state: PathBuf, limits: SpeedLimits) -> Result<Self> {
-        let opts = SessionOptions {
+    pub async fn open(root: PathBuf, state: PathBuf, limits: SpeedLimits, network:NetworkOptions) -> Result<Self> {
+        let mut opts = SessionOptions {
             persistence: Some(SessionPersistenceConfig::Json { folder: Some(state) }),
             fastresume: true,
-            disable_local_service_discovery: true,
-            listen: None,
+            disable_local_service_discovery: !network.enable_lsd,
+            disable_trackers:network.disable_trackers,
+            ipv4_only:network.ipv4_only,
+            peer_limit:network.peer_limit,
+            listen: if network.peer_port==0{None}else{Some(librqbit::ListenerOptions{mode:librqbit::ListenerMode::TcpAndUtp,listen_addr:std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED,network.peer_port)),ipv4_only:network.ipv4_only,enable_upnp_port_forwarding:false,..Default::default()})},
             ratelimits: limits.config()?,
             ..Default::default()
         };
+        if network.disable_dht{opts.dht=None;}else if let Some(dht)=opts.dht.as_mut(){dht.persistence=None;}
         Ok(Self(Session::new_with_opts(root, opts).await?))
     }
     pub fn set_limits(&self, limits: SpeedLimits) -> Result<()> {
