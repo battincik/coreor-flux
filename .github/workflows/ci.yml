@@ -18,6 +18,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
       - run: cargo check --workspace --all-targets
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build -p fluxd
+      - run: python tests/smoke.py
   web:
     runs-on: ubuntu-latest
     defaults:
