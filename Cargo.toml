@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/daemon", "crates/engine"]
-exclude = ["apps/desktop/src-tauri"]
+exclude = ["apps/desktop/src-tauri", "crates/engine-native"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

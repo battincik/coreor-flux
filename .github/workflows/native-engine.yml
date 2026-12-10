@@ -1,0 +1,20 @@
+name: Native engine qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/engine-native/**'
+      - '.github/workflows/native-engine.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  libtorrent:
+    name: libtorrent v2/hybrid/WebSeed qualification (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y build-essential cmake libboost-dev libssl-dev
+      - run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1
