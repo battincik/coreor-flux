@@ -27,8 +27,8 @@ impl NativeEngine{
     }
     fn add_params(&self,mut p:AddTorrentParams,folder:&Path,paused:bool)->Result<TorrentHandle>{
         p.set_save_path(folder.to_str().context("non UTF-8 path")?)?;
-        let mut flags=p.flags();flags.remove(TorrentFlags::AUTO_MANAGED);
-        if paused{flags.insert(TorrentFlags::PAUSED)}else{flags.remove(TorrentFlags::PAUSED)}
+        let mut flags=p.flags() & !TorrentFlags::AUTO_MANAGED;
+        if paused{flags |= TorrentFlags::PAUSED}else{flags=flags & !TorrentFlags::PAUSED}
         p.set_flags(flags);
         Ok(self.session.add_torrent(&p)?)
     }
