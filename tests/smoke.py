@@ -386,4 +386,34 @@ class Smoke(unittest.TestCase):
                     self.assertIn(b"ftyp",data[:64]);self.assertIn(b"moof",data)
                     subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-i","pipe:0","-f","null","-"],input=data,check=True,timeout=20)
                 finally:p.terminate();p.wait(timeout=10)
+    def test_managed_daemon_detach_keeps_service_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
+            with open(root/"detach.log","w+") as log:
+                p=subprocess.Popen([str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--shutdown-on-stdin-eof"],stdin=subprocess.PIPE,stdout=log,stderr=log)
+                try:
+                    url=f"http://127.0.0.1:{port}/api/status"
+                    for _ in range(150):
+                        if p.poll() is not None:self.fail("managed daemon exited early")
+                        try:
+                            with urllib.request.urlopen(url,timeout=1) as res:
+                                if res.status==200:break
+                        except OSError:pass
+                        time.sleep(.1)
+                    else:self.fail("managed daemon startup timed out")
+                    p.stdin.write(b"DETACH\n");p.stdin.flush();p.stdin.close()
+                    # Verify the pipe is closed but the real service continues responding.
+                    for _ in range(5):
+                        time.sleep(.2)
+                        self.assertIsNone(p.poll())
+                        with urllib.request.urlopen(url,timeout=2) as res:
+                            self.assertEqual(res.status,200)
+                            self.assertEqual(json.load(res)["product"],"coreor-flux")
+                finally:
+                    if p.poll() is None:p.terminate()
+                    try:p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:p.kill();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()

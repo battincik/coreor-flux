@@ -1,7 +1,7 @@
 //! Development desktop launcher. No remote IPC capabilities are exposed.
 use anyhow::{Context,Result,ensure};
 use clap::Parser;
-use std::{path::PathBuf,process::{Child,Command,Stdio},net::{TcpListener,TcpStream,SocketAddr},sync::Mutex,time::{Duration,Instant}};
+use std::{path::PathBuf,process::{Child,Command,Stdio},net::{TcpListener,TcpStream,SocketAddr},sync::{Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use std::io::{BufRead,BufReader,Read,Write};
 use tauri::{Manager,WebviewUrl,WebviewWindowBuilder,WindowEvent,RunEvent,menu::{Menu,MenuItem,CheckMenuItem},tray::TrayIconBuilder};
 
@@ -23,12 +23,17 @@ struct Args{
     #[cfg(feature="desktop-qualification")]
     #[arg(long)]qualify_desktop:bool,
 }
-struct Managed{child:Mutex<Option<Child>>,keep:bool}
+struct Managed{child:Mutex<Option<Child>>,keep:AtomicBool}
 impl Managed{
     fn stop(&self){
         if let Ok(mut guard)=self.child.lock(){
             if let Some(mut child)=guard.take(){
-                if self.keep{return}
+                if self.keep.load(Ordering::Acquire){
+                    if let Some(mut stdin)=child.stdin.take(){
+                        if stdin.write_all(b"DETACH\n").and_then(|_|stdin.flush()).is_ok(){return}
+                    }
+                    eprintln!("Could not detach managed daemon; shutting it down safely.");
+                }
                 drop(child.stdin.take());
                 let deadline=Instant::now()+Duration::from_secs(15);
                 while Instant::now()<deadline{
@@ -100,7 +105,7 @@ fn qualify(app:tauri::AppHandle){
 fn launch(args:&Args)->Result<Managed>{
     let addr=SocketAddr::from(([127,0,0,1],args.port));
     ensure!(args.port!=0,"invalid port");
-    let mut state=Managed{child:Mutex::new(None),keep:false};
+    let state=Managed{child:Mutex::new(None),keep:AtomicBool::new(false)};
     if let Some(binary)=args.daemon.as_ref(){
         ensure!(args.data.is_some()&&args.downloads.is_some()&&args.web.is_some(),"managed mode requires --data, --downloads and --web");
         let binary=binary.canonicalize()?;ensure!(binary.is_file(),"daemon is not a file");
@@ -108,7 +113,7 @@ fn launch(args:&Args)->Result<Managed>{
         let mut command=Command::new(binary);
         command.arg("--port").arg(args.port.to_string()).arg("--data").arg(args.data.as_ref().unwrap()).arg("--downloads").arg(args.downloads.as_ref().unwrap()).arg("--web").arg(args.web.as_ref().unwrap());
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        if args.keep_daemon{command.stdin(Stdio::null());}else{command.arg("--shutdown-on-stdin-eof").stdin(Stdio::piped());}
+        command.arg("--shutdown-on-stdin-eof").stdin(Stdio::piped());
         *state.child.lock().unwrap()=Some(command.spawn()?);
         let deadline=Instant::now()+Duration::from_secs(15);
         while !reachable(addr){
@@ -117,7 +122,7 @@ fn launch(args:&Args)->Result<Managed>{
             std::thread::sleep(Duration::from_millis(100));
         }
     }else{ensure!(reachable(addr),"no daemon listening; start fluxd or provide --daemon");}
-    state.keep=args.keep_daemon;
+    state.keep.store(args.keep_daemon,Ordering::Release);
     Ok(state)
 }
 fn startup_args(args:&Args)->Result<Vec<String>>{
@@ -144,10 +149,12 @@ fn main()->Result<()>{
             WebviewWindowBuilder::new(app,"main",WebviewUrl::External(allowed.clone())).title("Coreor Flux").visible(!hidden).inner_size(1200.,800.).min_inner_size(360.,480.)
                 .on_navigation(move|u|u.origin()==origin).build()?;
             let show=MenuItem::with_id(app,"show","Open Coreor Flux",true,None::<&str>)?;
-            let quit=MenuItem::with_id(app,"quit",if app.state::<Managed>().keep{"Exit (keep daemon running)"}else{"Exit"},true,None::<&str>)?;
+            let owned=app.state::<Managed>().child.lock().map(|c|c.is_some()).unwrap_or(false);
+            let quit=MenuItem::with_id(app,"quit",if owned{"Exit and stop daemon"}else{"Exit (daemon continues)"},true,None::<&str>)?;
+            let detach=MenuItem::with_id(app,"detach","Exit and keep daemon running",owned,None::<&str>)?;
             let auto=CheckMenuItem::with_id(app,"autostart","Start at sign-in",registration_allowed,app.autolaunch().is_enabled().unwrap_or(false),None::<&str>)?;
             let auto_item=auto.clone();
-            let menu=Menu::with_items(app,&[&show,&auto,&quit])?;
+            let menu=if owned{Menu::with_items(app,&[&show,&auto,&detach,&quit])?}else{Menu::with_items(app,&[&show,&auto,&quit])?};
             let mut tray=TrayIconBuilder::new().menu(&menu).tooltip("Coreor Flux").on_menu_event(move|app,event|match event.id().as_ref(){
                 "autostart"=>{
                     let manager=app.autolaunch();
@@ -156,7 +163,8 @@ fn main()->Result<()>{
                     let _=auto_item.set_checked(manager.is_enabled().unwrap_or(false));
                 },
                 "show"=>show_main(app),
-                "quit"=>app.exit(0),_=>{}
+                "detach"=>{app.state::<Managed>().keep.store(true,Ordering::Release);app.exit(0)},
+                "quit"=>{app.state::<Managed>().keep.store(false,Ordering::Release);app.exit(0)},_=>{}
             });
             if let Some(icon)=app.default_window_icon(){tray=tray.icon(icon.clone());}
             tray.build(app)?;

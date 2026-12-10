@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, default_value_t=0)] peer_port:u16,
     /// Explicit HTTPS origin for a local reverse proxy; setup stays local.
     #[arg(long)] remote_origin:Option<String>,
-    /// Managed desktop child: gracefully stop when its private stdin pipe closes.
+    /// Managed desktop child: stop on private stdin EOF, unless the desktop sends DETACH.
     #[arg(long)] shutdown_on_stdin_eof:bool,
     /// Optional explicit installed FFmpeg executable for bounded media conversion.
     #[arg(long)] ffmpeg:Option<PathBuf>,
@@ -548,20 +548,33 @@ async fn main()->Result<()> {
     let managed=a.shutdown_on_stdin_eof;
     axum::serve(listener,routes).with_graceful_shutdown(async move{
         let (tx,rx)=tokio::sync::oneshot::channel();
-        if managed{std::thread::spawn(move||{let mut input=std::io::stdin().lock();let _=std::io::copy(&mut input,&mut std::io::sink());let _=tx.send(());});}
+        if managed{std::thread::spawn(move||{
+            let mut input=std::io::stdin().lock();
+            let _=tx.send(managed_shutdown(&mut input));
+        });}
         #[cfg(unix)]
         let terminate=async{if let Ok(mut signal)=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){signal.recv().await;}else{std::future::pending::<()>().await;}};
         #[cfg(not(unix))]
         let terminate=std::future::pending::<()>();
-        tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = terminate=>{},_ = async {if managed{let _=rx.await;}else{std::future::pending::<()>().await;}}=>{}}
+        tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = terminate=>{},_ = async {if managed&&rx.await==Ok(true){return}std::future::pending::<()>().await;}=>{}}
     }).await?;
     remote::stop_managed(&app).await;
     queue_worker.abort();let _=queue_worker.await;
     if let Some(e)=app.0.engine.lock().await.as_ref(){e.stop().await;}
     drop(lock);Ok(())
 }
+// Only this exact command on the explicitly enabled private desktop pipe detaches.
+fn managed_shutdown(input:&mut impl std::io::Read)->bool{
+    let mut command=[0u8;7];
+    match input.read_exact(&mut command){
+        Ok(()) if &command==b"DETACH\n"=>false,
+        Ok(())=>{let _=std::io::copy(input,&mut std::io::sink());true},
+        Err(_)=>true
+    }
+}
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]fn private_desktop_pipe_protocol(){assert!(!managed_shutdown(&mut &b"DETACH\n"[..]));assert!(managed_shutdown(&mut &b""[..]));assert!(managed_shutdown(&mut &b"detach\n"[..]));assert!(managed_shutdown(&mut &b"DETACH"[..]));}
     #[test]fn rejects_escape(){let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();for p in ["..","../x","a/b","a\\b","/tmp","C:evil","CON"]{assert!(destination(&root,p).is_err());}assert!(destination(&root,"linux").unwrap().is_dir());}
     #[test]fn source_boundary(){let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();std::fs::write(root.join("fixture.bin"),b"hello").unwrap();assert!(allowed_source(&root,"fixture.bin").is_ok());for s in ["../fixture.bin","/etc/passwd","C:/Windows",""]{assert!(allowed_source(&root,s).is_err());}}
     #[test]fn secret_size(){assert_eq!(secret().len(),64);assert_ne!(secret(),secret());}

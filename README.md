@@ -40,3 +40,5 @@ Build `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml`. Run `core
 
 ### Experimental existing tunnel clients and FFmpeg
 Configure explicit absolute `--tailscale`, `--cloudflared`, and/or `--ffmpeg` executable paths. Tunnel control is available only to the local administrator, requires password/MFA and an already configured approved HTTPS origin. Existing Tailscale Serve configuration is never overwritten; only the app-owned foreground process is stopped. For Cloudflare, set a private named tunnel and correct ingress in the provider first; tokens are not persisted. Do not expose the development daemon publicly. FFmpeg streams bounded fragmented MP4 without seeking.
+
+Desktop tray exit options distinguish stopping an owned daemon from leaving it running. Closing the window still hides it. Reopen a retained daemon with `coreor-flux-desktop --port 9091` (without `--daemon`); an explicit managed launch refuses an occupied port. Autostart registration starts the launcher at sign-in, not a privileged OS service.
