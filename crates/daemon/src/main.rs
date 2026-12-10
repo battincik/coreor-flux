@@ -4,6 +4,7 @@ mod schedule;
 mod accounts;
 mod files;
 mod remote;
+mod mfa;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
@@ -41,7 +42,7 @@ struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
     root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>,
     bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], SessionToken>>,
-    attempts: Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>, sockets:Arc<tokio::sync::Semaphore>,
+    attempts: Mutex<(Instant,u32)>, mfa_attempts:Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>, sockets:Arc<tokio::sync::Semaphore>,
 }
 #[derive(Clone)]struct SessionToken{user_id:i64,expires:Instant,id:String}
 type ApiResult<T> = std::result::Result<T, ErrCode>;
@@ -135,9 +136,10 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
     }
     // Central deny-by-default authorization for every management endpoint.
     if path.starts_with("/api/")&&!matches!(path,"/api/status"|"/api/setup"|"/api/login"){
+        if !h.contains_key(header::AUTHORIZATION)&&path!="/api/events"&&path!="/api/files/content"{return denied().into_response()}
         let u=match authorize(&app,h){Ok(u)=>u,Err(e)=>return e.into_response()};
         if u.role!="admin"{
-            let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke"|"/api/events")||
+            let allowed=matches!(path,"/api/me"|"/api/logout"|"/api/sessions"|"/api/sessions/revoke"|"/api/events"|"/api/mfa"|"/api/mfa/start"|"/api/mfa/confirm"|"/api/mfa/disable")||
                 (path=="/api/torrents"&&(!is_write||u.role=="operator"))||
                 (matches!(path,"/api/files/list"|"/api/files/content")&&!is_write)||(path=="/api/files/mkdir"&&u.role=="operator")||
                 (path.starts_with("/api/torrents/")&&(!is_write||u.role=="operator"&&path.ends_with("/pause")||u.role=="operator"&&path.ends_with("/files")||u.role=="operator"&&path.ends_with("/labels")));
@@ -175,7 +177,7 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
     Ok(Json(json!({"initialized":true})))
 }
 fn default_username()->String{"admin".into()}
-#[derive(Deserialize)] struct Login { #[serde(default="default_username")] username:String,password:String }
+#[derive(Deserialize)] struct Login { #[serde(default="default_username")] username:String,password:String,code:Option<String> }
 async fn login(State(app):State<App>,h:HeaderMap,Json(body):Json<Login>)->ApiResult<Response> {
     let _gate=app.0.login_gate.lock().await;
     throttle(&app)?;
@@ -183,6 +185,7 @@ async fn login(State(app):State<App>,h:HeaderMap,Json(body):Json<Login>)->ApiRes
     let (user,hash)={let db=app.0.db.lock().map_err(internal)?;accounts::credential(&db,&body.username).map_err(internal)?.filter(|(u,_)|u.enabled).ok_or_else(denied)?};
     let valid=tokio::task::spawn_blocking(move||PasswordHash::new(&hash).ok().is_some_and(|h|Argon2::default().verify_password(body.password.as_bytes(),&h).is_ok())).await.map_err(internal)?;
     if !valid{return Err(denied())}
+    {let db=app.0.db.lock().map_err(internal)?;if mfa::enabled(&db,user.id).map_err(internal)?{if body.code.is_none(){return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_required"))}if !mfa::verify(&db,user.id,body.code.as_deref()).map_err(internal)?{return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_invalid"))}}}
     let token=secret();let mut ts=app.0.tokens.lock().map_err(internal)?;
     ts.retain(|_,v|v.expires>Instant::now());if ts.len()>=128{return Err(ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))}
     ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret()});
@@ -414,7 +417,7 @@ async fn main()->Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("another daemon uses this data directory")?;
     let db=Connection::open(data.join("flux.sqlite"))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-    catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;
+    catalog::migrate(&db)?;queue::migrate(&db)?;accounts::migrate(&db)?;mfa::migrate(&db)?;
     let backend=if cfg!(feature="native-engine"){"libtorrent"}else{"librqbit"};
     let previous=get_setting(&db,"engine_backend")?;
     if let Some(ref v)=previous{ensure!(v==backend,"use a separate data directory for each engine; automatic migration is not enabled");}else if backend=="libtorrent"{ensure!(get_setting(&db,"password")?.is_none(),"native engine requires a new data directory until migration is supported");}
@@ -425,10 +428,10 @@ async fn main()->Result<()> {
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
     let routes=Router::new();
     #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
-    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
     if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}
