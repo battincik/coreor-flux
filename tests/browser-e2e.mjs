@@ -33,8 +33,10 @@ try{
  await page.locator('form select').selectOption('direct');
  await page.getByRole('button',{name:'Create local administrator',exact:true}).click();
  await page.getByRole('heading',{name:/Transfers/}).first().waitFor();
+ const folderResponse=page.waitForResponse(r=>r.url().includes('/api/files/list?path=')&&r.request().method()==='GET');
  await page.getByRole('button',{name:'Choose existing folder',exact:true}).click();
- await page.getByLabel('Choose existing folder',{exact:true}).selectOption('existing');
+ assert.equal((await folderResponse).status(),200);
+ await page.getByTestId('destination-select').selectOption('existing');
  assert.equal(await page.getByLabel('Download subfolder (optional)',{exact:true}).inputValue(),'existing');
  const payload=Buffer.from('flux browser fixture');
  const piece=createHash('sha1').update(payload).digest();

@@ -51,7 +51,9 @@ pub async fn start(State(app):State<App>,h:HeaderMap,Json(b):Json<Start>)->ApiRe
     let db=app.0.db.lock().map_err(internal)?;if enabled(&db,u.id).map_err(internal)?{return Err(invalid(()))}
     db.execute("INSERT INTO mfa_pending VALUES(?1,?2,?3,?4) ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,expires=excluded.expires,session_hash=excluded.session_hash",params![u.id,key.as_slice(),now()+600,current.as_slice()]).map_err(internal)?;
     let encoded=BASE32_NOPAD.encode(&key);let label=format!("Coreor Flux:{}",u.username);let uri=format!("otpauth://totp/{}?secret={encoded}&issuer=Coreor%20Flux&algorithm=SHA1&digits=6&period=30",url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>());
-    Ok(Json(json!({"secret":encoded,"uri":uri,"expires_in":600})))
+    let qr=qrcode::QrCode::new(uri.as_bytes()).map_err(internal)?.render::<qrcode::render::svg::Color>().min_dimensions(256,256).build();
+    let qr=base64::Engine::encode(&base64::engine::general_purpose::STANDARD,qr.as_bytes());
+    Ok(Json(json!({"secret":encoded,"uri":uri,"qr_svg_base64":qr,"expires_in":600})))
 }
 #[derive(Deserialize)]pub struct Confirm{code:String}
 pub async fn confirm(State(app):State<App>,h:HeaderMap,Json(b):Json<Confirm>)->ApiResult<Json<Value>>{

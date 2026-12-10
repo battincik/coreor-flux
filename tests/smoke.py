@@ -192,6 +192,11 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/files/list?path=../",token=operator)[0],400)
                     self.assertEqual(req("/users/"+str(uid)+"/disable",{},token)[0],204)
                     self.assertEqual(req("/me",token=operator)[0],401)
+                    self.assertEqual(req("/users/"+str(uid)+"/update",{"role":"viewer","enabled":True,"password":password},token)[0],204)
+                    status,result=req("/login",{"username":"operator1","password":"operator-password-123"});self.assertEqual(status,200);self.assertEqual(result["user"]["role"],"viewer")
+                    self.assertEqual(req("/files/mkdir",{"path":"blocked"},result["token"])[0],403)
+                    self.assertEqual(req("/users/"+str(uid)+"/update",{"role":"operator","enabled":True,"password":password,"new_password":"recovered-password-123","reset_mfa":True},token)[0],204)
+                    self.assertEqual(req("/me",token=result["token"])[0],401)
                     # Allow periodic persistence to finish before simulating process restart.
                     time.sleep(2)
                 finally:
@@ -269,6 +274,7 @@ class Smoke(unittest.TestCase):
                     status,body,headers=req("/login",{"password":password});self.assertEqual(status,200);token=body["token"]
                     self.assertEqual(req("/mfa",token=token)[1],{"enabled":False,"recovery_remaining":0})
                     status,body,_=req("/mfa/start",{"password":password},token);self.assertEqual(status,200)
+                    self.assertIn(b"<svg",base64.b64decode(body["qr_svg_base64"]))
                     key=base64.b32decode(body["secret"]);step=int(time.time())//30
                     mac=hmac.new(key,struct.pack(">Q",step),hashlib.sha1).digest();offset=mac[-1]&15
                     code=f"{(int.from_bytes(mac[offset:offset+4],'big')&0x7fffffff)%1000000:06d}"
