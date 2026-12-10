@@ -41,11 +41,11 @@ struct Args {
 struct App(Arc<Inner>);
 struct Inner {
     db: Mutex<Connection>, engine: AsyncMutex<Option<Arc<Engine>>>,
-    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>,
+    root: PathBuf, state: PathBuf, origin: String, host: String, network:NetworkOptions, remote:Option<(String,String)>, remote_enabled:std::sync::atomic::AtomicBool,
     bootstrap: Mutex<Option<[u8;32]>>, tokens: Mutex<HashMap<[u8;32], SessionToken>>,
     attempts: Mutex<(Instant,u32)>, mfa_attempts:Mutex<(Instant,u32)>, login_gate: AsyncMutex<()>, mutations: AsyncMutex<()>, creation: AsyncMutex<()>, sockets:Arc<tokio::sync::Semaphore>,
 }
-#[derive(Clone)]struct SessionToken{user_id:i64,expires:Instant,id:String}
+#[derive(Clone)]struct SessionToken{user_id:i64,expires:Instant,id:String,remote:bool}
 type ApiResult<T> = std::result::Result<T, ErrCode>;
 struct ErrCode(StatusCode, &'static str);
 impl IntoResponse for ErrCode { fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1}))).into_response() } }
@@ -100,7 +100,7 @@ fn token_hash(headers:&HeaderMap)->ApiResult<[u8;32]>{
 }
 fn authorize(app:&App,headers:&HeaderMap)->ApiResult<accounts::User>{
     let hash=token_hash(headers)?;
-    let id={let mut tokens=app.0.tokens.lock().map_err(internal)?;tokens.retain(|_,s|s.expires>Instant::now());tokens.get(&hash).ok_or_else(denied)?.user_id};
+    let id={let mut tokens=app.0.tokens.lock().map_err(internal)?;tokens.retain(|_,s|s.expires>Instant::now());let s=tokens.get(&hash).ok_or_else(denied)?;let local=headers.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str());if s.remote==local||s.remote&&!app.0.remote_enabled.load(std::sync::atomic::Ordering::Acquire){return Err(denied())}s.user_id};
     let db=app.0.db.lock().map_err(internal)?;
     accounts::by_id(&db,id).map_err(internal)?.filter(|u|u.enabled).ok_or_else(denied)
 }
@@ -128,7 +128,7 @@ async fn guard(State(app):State<App>, req: axum::extract::Request, next: Next) -
     let host=h.get(header::HOST).and_then(|v|v.to_str().ok());
     let origin=h.get(header::ORIGIN).and_then(|v|v.to_str().ok());
     let local=host==Some(app.0.host.as_str());
-    let remote=app.0.remote.as_ref().filter(|(authority,_)|host==Some(authority.as_str()));
+    let remote=app.0.remote.as_ref().filter(|(authority,_)|app.0.remote_enabled.load(std::sync::atomic::Ordering::Acquire)&&host==Some(authority.as_str()));
     let allowed_origin=if local{Some(app.0.origin.as_str())}else{remote.map(|(_,o)|o.as_str())};
     let path=req.uri().path();
     let is_write=!matches!(*req.method(),axum::http::Method::GET|axum::http::Method::HEAD);
@@ -191,12 +191,12 @@ async fn login(State(app):State<App>,h:HeaderMap,Json(body):Json<Login>)->ApiRes
     {let db=app.0.db.lock().map_err(internal)?;if mfa::enabled(&db,user.id).map_err(internal)?{if body.code.is_none(){return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_required"))}if !mfa::verify(&db,user.id,body.code.as_deref()).map_err(internal)?{audit::record(&db,Some(user.id),"mfa_failed").map_err(internal)?;return Err(ErrCode(StatusCode::UNAUTHORIZED,"mfa_invalid"))}}}
     let token=secret();let mut ts=app.0.tokens.lock().map_err(internal)?;
     ts.retain(|_,v|v.expires>Instant::now());if ts.len()>=128{return Err(ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))}
-    ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret()});drop(ts);audit_event(&app,Some(user.id),"login_success");
+    ts.insert(digest(&token),SessionToken{user_id:user.id,expires:Instant::now()+Duration::from_secs(3600),id:secret(),remote:h.get(header::HOST).and_then(|v|v.to_str().ok())!=Some(app.0.host.as_str())});drop(ts);audit_event(&app,Some(user.id),"login_success");
     let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};
     let cookie=format!("flux_media={token}; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=3600{secure}");
     let mut response=Json(json!({"token":token,"user":user})).into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&cookie).map_err(internal)?);Ok(response)
 }
-async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<Response>{let u=authorize(&app,&h)?;let key=token_hash(&h)?;app.0.tokens.lock().map_err(internal)?.remove(&key);audit_event(&app,Some(u.id),"logout");let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};let mut response=StatusCode::NO_CONTENT.into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&format!("flux_media=; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=0{secure}")).map_err(internal)?);Ok(response)}
+async fn logout(State(app):State<App>,h:HeaderMap)->ApiResult<Response>{let u=authorize(&app,&h)?;let key=token_hash(&h)?;app.0.tokens.lock().map_err(internal)?.remove(&key);audit_event(&app,Some(u.id),"logout_event");let secure=if h.get(header::HOST).and_then(|v|v.to_str().ok())==Some(app.0.host.as_str()){""}else{"; Secure"};let mut response=StatusCode::NO_CONTENT.into_response();response.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&format!("flux_media=; HttpOnly; SameSite=Strict; Path=/api/files/content; Max-Age=0{secure}")).map_err(internal)?);Ok(response)}
 #[derive(Deserialize)]struct PasswordChange{current:String,new_password:String,code:Option<String>}
 async fn change_password(State(app):State<App>,h:HeaderMap,Json(b):Json<PasswordChange>)->ApiResult<StatusCode>{
     let _g=app.0.login_gate.lock().await;let u=authorize(&app,&h)?;let current=token_hash(&h)?;
@@ -450,13 +450,14 @@ async fn main()->Result<()> {
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let remote=a.remote_origin.as_deref().map(remote_origin).transpose()?;ensure!(remote.is_none()||initialized,"complete local setup before enabling remote access");
+    let remote_enabled=remote.is_some()&&get_setting(&db,"remote_disabled")?.as_deref()!=Some("1");
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
     let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),effective_limits(&db)?,network).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
-    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
+    let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,network,remote,remote_enabled:std::sync::atomic::AtomicBool::new(remote_enabled),origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),mfa_attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(()),creation:AsyncMutex::new(()),sockets:Arc::new(tokio::sync::Semaphore::new(32))}));
     let routes=Router::new();
     #[cfg(feature="native-engine")] let routes=routes.route("/api/torrents/{id}/native",post(native_controls));
-    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/account/password",post(change_password)).route("/api/security/events",get(security_events)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=routes.route("/api/status",get(status)).route("/api/me",get(me)).route("/api/account/password",post(change_password)).route("/api/security/events",get(security_events)).route("/api/mfa",get(mfa::status)).route("/api/mfa/start",post(mfa::start)).route("/api/mfa/confirm",post(mfa::confirm)).route("/api/mfa/disable",post(mfa::disable)).route("/api/events",get(events)).route("/api/remote/status",get(remote::status)).route("/api/remote/enabled",post(remote::enabled)).route("/api/files/list",get(files::list)).route("/api/files/content",get(files::content)).route("/api/files/mkdir",post(files::mkdir)).route("/api/users",get(users).post(create_user)).route("/api/users/{id}/disable",post(disable_user)).route("/api/sessions",get(sessions)).route("/api/sessions/revoke",post(revoke)).route("/api/metainfo/create",post(create_metainfo)).route("/api/torrents/{id}/peers",get(peers)).route("/api/settings/queue",get(get_queue).post(set_queue)).route("/api/torrents/{id}/queue",post(enqueue)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/settings/schedule",get(get_schedule).post(set_schedule)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     let worker_app=app.clone();let queue_worker=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(2));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);let mut clock=queue::SeedClock::default();let mut failing=false;loop{tick.tick().await;let failed=queue_tick(&worker_app,&mut clock).await.is_err();if failed&&!failing{eprintln!("Transfer scheduler: reconciliation failed; no further starts in this tick");}failing=failed;}});
     println!("Coreor Flux: http://{host} (loopback listener)");
     if app.0.remote.is_some(){eprintln!("Experimental remote HTTPS origin enabled: use only a private trusted proxy; production security gates are not yet complete.");}

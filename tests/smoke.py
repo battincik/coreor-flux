@@ -284,6 +284,14 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/account/password",{"current":password,"new_password":"new-password-test-456"},new,same)[0],204)
                     self.assertIn("password_changed",[e["event"] for e in req("/security/events",token=new,headers=host)[1]["events"]])
                     self.assertEqual(req("/logout",{},new,same)[0],204)
-                    self.assertEqual(req("/login",{"password":"new-password-test-456"},headers=same)[0],200)
+                    status,body,_=req("/login",{"password":"new-password-test-456"},headers=same);self.assertEqual(status,200);new=body["token"]
+                    self.assertEqual(req("/me",token=new)[0],401)
+                    self.assertEqual(req("/remote/enabled",{"enabled":False},new,same)[0],204)
+                    self.assertEqual(req("/status",headers=host)[0],403)
+                    status,body,_=req("/login",{"password":"new-password-test-456"});self.assertEqual(status,200);local=body["token"]
+                    self.assertFalse(req("/remote/status",token=local)[1]["enabled"])
+                    self.assertEqual(req("/remote/enabled",{"enabled":True},local)[0],204)
+                    self.assertEqual(req("/status",headers=host)[0],200)
+                    self.assertEqual(req("/me",token=new,headers=host)[0],401)
                 finally:p.terminate();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()
