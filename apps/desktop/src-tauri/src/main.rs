@@ -2,7 +2,7 @@
 use anyhow::{Context,Result,ensure};
 use clap::Parser;
 use std::{path::PathBuf,process::{Child,Command,Stdio},net::{TcpListener,TcpStream,SocketAddr},sync::Mutex,time::{Duration,Instant}};
-use std::io::{Read,Write};
+use std::io::{BufRead,BufReader,Read,Write};
 use tauri::{Manager,WebviewUrl,WebviewWindowBuilder,WindowEvent,RunEvent,menu::{Menu,MenuItem,CheckMenuItem},tray::TrayIconBuilder};
 
 use tauri_plugin_autostart::ManagerExt;
@@ -45,15 +45,30 @@ impl Drop for Managed{fn drop(&mut self){self.stop();}}
 fn reachable(addr:SocketAddr)->bool{
     fn probe(addr:SocketAddr)->Result<bool>{
         let mut socket=TcpStream::connect_timeout(&addr,Duration::from_millis(250))?;
-        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
-        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
-        write!(socket,"GET /api/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n")?;
-        let mut bytes=Vec::new();socket.take(8193).read_to_end(&mut bytes)?;
-        ensure!(bytes.len()<=8192,"oversized status response");
-        let split=bytes.windows(4).position(|w|w==b"\r\n\r\n").context("invalid HTTP response")?;
-        let header=std::str::from_utf8(&bytes[..split])?;
-        ensure!(header.lines().next().is_some_and(|l|l.starts_with("HTTP/1.1 200 ")||l.starts_with("HTTP/1.0 200 ")),"unexpected HTTP status");
-        let body:serde_json::Value=serde_json::from_slice(&bytes[split+4..])?;
+        socket.set_read_timeout(Some(Duration::from_millis(750)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(750)))?;
+        let request=format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n");
+        socket.write_all(request.as_bytes())?;
+        let mut response=BufReader::new(socket).take(8192);
+        let mut line=String::new();
+        response.read_line(&mut line)?;
+        ensure!(line.starts_with("HTTP/1.1 200 ")||line.starts_with("HTTP/1.0 200 "),"unexpected HTTP status");
+        let mut length:Option<usize>=None;
+        loop{
+            line.clear();
+            ensure!(response.read_line(&mut line)?>0&&line.ends_with("\r\n"),"incomplete status headers");
+            if line=="\r\n"{break}
+            let (key,value)=line.split_once(':').context("invalid status header")?;
+            if key.eq_ignore_ascii_case("content-length"){
+                ensure!(length.is_none(),"duplicate content length");
+                length=Some(value.trim().parse()?);
+            }
+            ensure!(!key.eq_ignore_ascii_case("transfer-encoding"),"unsupported transfer encoding");
+        }
+        let length=length.context("status content length missing")?;
+        ensure!(length>0&&length<=4096&&(length as u64)<=response.limit(),"invalid status body size");
+        let mut bytes=vec![0;length];response.read_exact(&mut bytes)?;
+        let body:serde_json::Value=serde_json::from_slice(&bytes)?;
         Ok(body["product"]=="coreor-flux"&&body["initialized"].is_boolean()&&body["version"].is_string())
     }
     probe(addr).unwrap_or(false)
@@ -156,6 +171,23 @@ fn main()->Result<()>{
 
 #[cfg(test)]mod tests{use super::*;#[test]fn attach_autostart_arguments(){let a=Args::try_parse_from(["flux","--port","9123"]).unwrap();assert_eq!(startup_args(&a).unwrap(),vec!["--port","9123","--start-hidden"]);}}
 
-#[cfg(test)]mod endpoint_tests{use super::*;fn server(body:&'static str)->SocketAddr{let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();std::thread::spawn(move||{let(mut stream,_)=listener.accept().unwrap();let mut request=[0;1024];let _=stream.read(&mut request);let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);});addr}
-#[test]fn rejects_unrelated_local_http_service(){assert!(!reachable(server("{\"version\":\"0.1.0\"}")));}
-#[test]fn accepts_flux_status(){assert!(reachable(server("{\"product\":\"coreor-flux\",\"version\":\"0.1.0\",\"initialized\":false}")));}}
+#[cfg(test)]mod endpoint_tests{
+    use super::*;
+    fn server(body:&'static str,declared:Option<usize>)->SocketAddr{
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
+        std::thread::spawn(move||{
+            let(mut stream,_)=listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            {
+                let mut reader=BufReader::new(&mut stream);
+                loop{let mut line=String::new();if reader.read_line(&mut line).unwrap_or(0)==0||line=="\r\n"{break}}
+            }
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",declared.unwrap_or(body.len()),body);
+            let _=stream.write_all(response.as_bytes());
+        });addr
+    }
+    #[test]fn rejects_unrelated_local_http_service(){assert!(!reachable(server("{\"version\":\"0.1.0\"}",None)));}
+    #[test]fn accepts_flux_status(){assert!(reachable(server("{\"product\":\"coreor-flux\",\"version\":\"0.1.0\",\"initialized\":false}",None)));}
+    #[test]fn rejects_truncated_status(){assert!(!reachable(server("{\"product\":\"coreor-flux\",\"version\":\"0.1.0\",\"initialized\":false}",Some(1000))));}
+    #[test]fn rejects_oversized_status(){assert!(!reachable(server("{}",Some(8193))));}
+}
