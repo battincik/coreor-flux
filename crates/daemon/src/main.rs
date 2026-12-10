@@ -4,7 +4,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use axum::{Router, Json, extract::{State, Path, Query, DefaultBodyLimit}, http::{HeaderMap, StatusCode, header, HeaderValue}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
-use flux_engine::Engine;
+use flux_engine::{Engine, SpeedLimits};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -38,6 +38,27 @@ fn denied() -> ErrCode { ErrCode(StatusCode::UNAUTHORIZED,"unauthorized") }
 fn digest(s: &str) -> [u8;32] { Sha256::digest(s.as_bytes()).into() }
 fn secret() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); b.iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join("") }
 fn get_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> { db.query_row("SELECT value FROM settings WHERE key=?1",[key],|r|r.get(0)).optional() }
+fn read_limits(db:&Connection)->Result<SpeedLimits>{
+    let limits:SpeedLimits=match get_setting(db,"speed_limits")?{Some(v)=>serde_json::from_str(&v)?,None=>SpeedLimits::default()};
+    limits.config()?;Ok(limits)
+}
+async fn get_limits(State(app):State<App>,h:HeaderMap)->ApiResult<Json<SpeedLimits>>{
+    authorize(&app,&h)?;let db=app.0.db.lock().map_err(internal)?;Ok(Json(read_limits(&db).map_err(internal)?))
+}
+async fn set_limits(State(app):State<App>,h:HeaderMap,Json(limits):Json<SpeedLimits>)->ApiResult<Json<SpeedLimits>>{
+    authorize(&app,&h)?;limits.config().map_err(invalid)?;
+    let _g=app.0.mutations.lock().await;
+    let e=app.0.engine.lock().await.clone();
+    {
+        let db=app.0.db.lock().map_err(internal)?;
+        db.execute("INSERT INTO settings(key,value) VALUES('speed_limits',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&limits).map_err(internal)?]).map_err(internal)?;
+    }
+    if let Some(e)=e {e.set_limits(limits).map_err(internal)?;}
+    Ok(Json(limits))
+}
+async fn session_stats(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
+    authorize(&app,&h)?;Ok(Json(engine(&app).await?.session_stats().map_err(internal)?))
+}
 fn authorize(app: &App, headers: &HeaderMap) -> ApiResult<()> {
     let t=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).ok_or_else(denied)?;
     let mut tokens=app.0.tokens.lock().map_err(internal)?;
@@ -73,7 +94,7 @@ async fn setup(State(app):State<App>, Json(body):Json<Setup>) -> ApiResult<Json<
     if !(12..=128).contains(&body.password.len()) || !matches!(body.policy.as_str(),"direct"|"vpn_required") {return Err(invalid(()))}
     let password=body.password;
     let hash=tokio::task::spawn_blocking(move || Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|())).await.map_err(internal)?.map_err(internal)?;
-    let new_engine=if body.policy=="direct"{Some(Arc::new(Engine::open(app.0.root.clone(),app.0.state.clone()).await.map_err(internal)?))}else{None};
+    let new_engine=if body.policy=="direct"{Some(Arc::new(Engine::open(app.0.root.clone(),app.0.state.clone(),SpeedLimits::default()).await.map_err(internal)?))}else{None};
     {
         let mut db=app.0.db.lock().map_err(internal)?;
         let tx=db.transaction().map_err(internal)?;
@@ -163,10 +184,10 @@ async fn main()->Result<()> {
     let state=data.join("resume");std::fs::create_dir_all(&state)?;
     let initialized=get_setting(&db,"password")?.is_some();let policy=get_setting(&db,"policy")?;
     let host=format!("127.0.0.1:{}",a.port);let listener=tokio::net::TcpListener::bind(&host).await.context("web port unavailable")?;
-    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone()).await?))}else{None};
+    let e=if initialized && policy.as_deref()==Some("direct"){Some(Arc::new(Engine::open(root.clone(),state.clone(),read_limits(&db)?).await?))}else{None};
     let bootstrap=if !initialized{let code=secret();eprintln!("Local setup code (one time): {code}");Some(digest(&code))}else{None};
     let app=App(Arc::new(Inner{db:Mutex::new(db),engine:AsyncMutex::new(e),root,state,origin:format!("http://{host}"),host:host.clone(),bootstrap:Mutex::new(bootstrap),tokens:Mutex::new(HashMap::new()),attempts:Mutex::new((Instant::now(),0)),login_gate:AsyncMutex::new(()),mutations:AsyncMutex::new(())}));
-    let routes=Router::new().route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
+    let routes=Router::new().route("/api/status",get(status)).route("/api/settings/speed",get(get_limits).post(set_limits)).route("/api/session/stats",get(session_stats)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/torrents",get(list).post(add)).route("/api/torrents/{id}",get(details)).route("/api/torrents/{id}/pause",post(pause)).route("/api/torrents/{id}/files",post(select)).route("/api/torrents/{id}/labels",post(label)).route("/api/torrents/{id}/forget",post(forget)).route("/api/history",get(history)).route("/api/history/clear",post(clear_history)).fallback_service(tower_http::services::ServeDir::new(a.web)).layer(DefaultBodyLimit::max(6*1024*1024)).layer(middleware::from_fn_with_state(app.clone(),guard)).with_state(app.clone());
     println!("Coreor Flux: http://{host} (local development only)");
     axum::serve(listener,routes).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await?;
     if let Some(e)=app.0.engine.lock().await.as_ref(){e.stop().await;}

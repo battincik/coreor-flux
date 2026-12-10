@@ -1,7 +1,9 @@
 //! Torrent adapter. The upstream HTTP server is never exposed.
 use anyhow::{Context, Result, ensure};
 use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions, SessionPersistenceConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
+use librqbit::limits::LimitsConfig;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 #[derive(Serialize)]
@@ -13,17 +15,43 @@ pub struct Torrent {
     pub paused: bool,
     pub stats: serde_json::Value,
 }
+/// KiB/s, zero means unlimited. A nonzero rate must accommodate a peer block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeedLimits {
+    pub download_kib: u32,
+    pub upload_kib: u32,
+}
+impl SpeedLimits {
+    pub fn config(self) -> Result<LimitsConfig> {
+        fn rate(kib:u32)->Result<Option<NonZeroU32>> {
+            ensure!(kib==0 || (64..=4_194_303).contains(&kib), "rate outside supported range");
+            Ok(NonZeroU32::new(kib*1024))
+        }
+        Ok(LimitsConfig{download_bps:rate(self.download_kib)?,upload_bps:rate(self.upload_kib)?})
+    }
+}
 pub struct Engine(Arc<Session>);
 impl Engine {
-    pub async fn open(root: PathBuf, state: PathBuf) -> Result<Self> {
+    pub async fn open(root: PathBuf, state: PathBuf, limits: SpeedLimits) -> Result<Self> {
         let opts = SessionOptions {
             persistence: Some(SessionPersistenceConfig::Json { folder: Some(state) }),
             fastresume: true,
             disable_local_service_discovery: true,
             listen: None,
+            ratelimits: limits.config()?,
             ..Default::default()
         };
         Ok(Self(Session::new_with_opts(root, opts).await?))
+    }
+    pub fn set_limits(&self, limits: SpeedLimits) -> Result<()> {
+        let c=limits.config()?;
+        if self.0.ratelimits.get_download_bps()!=c.download_bps { self.0.ratelimits.set_download_bps(c.download_bps); }
+        if self.0.ratelimits.get_upload_bps()!=c.upload_bps { self.0.ratelimits.set_upload_bps(c.upload_bps); }
+        Ok(())
+    }
+    pub fn session_stats(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(librqbit::Api::new(self.0.clone(),None).api_session_stats())?)
     }
     pub fn list(&self) -> Vec<Torrent> {
         self.0.with_torrents(|items| items.map(|(id, t)| Torrent {
@@ -61,4 +89,11 @@ impl Engine {
     // Deliberately keep physical files until platform-safe deletion is implemented.
     pub async fn forget(&self, id: usize) -> Result<()> { self.0.delete(id.into(), false).await?; Ok(()) }
     pub async fn stop(&self) { self.0.stop().await; }
+}
+
+#[cfg(test)] mod speed_tests {
+    use super::*;
+    #[test] fn units_and_unlimited() {let c=SpeedLimits{download_kib:1024,upload_kib:0}.config().unwrap();assert_eq!(c.download_bps.unwrap().get(),1_048_576);assert_eq!(c.upload_bps,None);}
+    #[test] fn boundaries() {for n in [1,63,4_194_304,u32::MAX]{assert!(SpeedLimits{download_kib:n,upload_kib:0}.config().is_err());}for n in [64,4_194_303]{assert!(SpeedLimits{download_kib:n,upload_kib:n}.config().is_ok());}}
+    #[test] fn rejects_partial_config(){assert!(serde_json::from_str::<SpeedLimits>("{\"download_kib\":0}").is_err());}
 }

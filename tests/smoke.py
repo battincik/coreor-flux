@@ -39,8 +39,18 @@ class Smoke(unittest.TestCase):
                     status,body=req("/login",{"password":password}); self.assertEqual(status,200); token=body["token"]
                     self.assertEqual(req("/torrents",token=token)[0],503)
                     self.assertEqual(req("/history",token=token),(200,{"history":[]}))
+                    self.assertEqual(req("/settings/speed")[0],401)
+                    self.assertEqual(req("/settings/speed",token=token),(200,{"download_kib":0,"upload_kib":0}))
+                    self.assertEqual(req("/settings/speed",{"download_kib":63,"upload_kib":0},token)[0],400)
+                    self.assertEqual(req("/settings/speed",{"download_kib":1024,"upload_kib":256},token),(200,{"download_kib":1024,"upload_kib":256}))
+                    self.assertEqual(req("/settings/speed",token=token),(200,{"download_kib":1024,"upload_kib":256}))
+                    self.assertEqual(req("/session/stats",token=token)[0],503)
                     self.assertEqual(req("/logout",{},token)[0],204)
                     self.assertEqual(req("/history",token=token)[0],401)
                 finally:
                     p.terminate(); p.wait(timeout=10)
+            import sqlite3
+            with sqlite3.connect(root/"data"/"flux.sqlite") as db:
+                stored=db.execute("SELECT value FROM settings WHERE key='speed_limits'").fetchone()
+                self.assertEqual(json.loads(stored[0]),{"download_kib":1024,"upload_kib":256})
 if __name__=="__main__": unittest.main()
