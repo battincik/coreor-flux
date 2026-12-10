@@ -50,7 +50,8 @@ class Smoke(unittest.TestCase):
                 finally:
                     p.terminate(); p.wait(timeout=10)
             import sqlite3
-            with sqlite3.connect(root/"data"/"flux.sqlite") as db:
+            from contextlib import closing
+            with closing(sqlite3.connect(root/"data"/"flux.sqlite")) as db:
                 stored=db.execute("SELECT value FROM settings WHERE key='speed_limits'").fetchone()
                 self.assertEqual(json.loads(stored[0]),{"download_kib":1024,"upload_kib":256})
 if __name__=="__main__": unittest.main()
