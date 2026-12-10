@@ -34,3 +34,4 @@ jobs:
           key: desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}
           restore-keys: desktop-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+      - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

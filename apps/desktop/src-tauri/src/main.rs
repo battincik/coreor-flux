@@ -78,7 +78,7 @@ fn main()->Result<()>{
     let args=Args::parse();let state=launch(&args)?;let url=format!("http://127.0.0.1:{}",args.port);
     let allowed:url::Url=url.parse()?;let hidden=args.start_hidden;
     let startup=startup_args(&args);let registration_allowed=startup.is_ok();
-    let app=tauri::Builder::default().plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent,Some(startup.unwrap_or_default()))).manage(state)
+    let app=tauri::Builder::default().plugin(tauri_plugin_autostart::Builder::new().args(startup.unwrap_or_default()).build()).manage(state)
         .setup(move|app|{
             let origin=allowed.origin();
             WebviewWindowBuilder::new(app,"main",WebviewUrl::External(allowed.clone())).title("Coreor Flux").visible(!hidden).inner_size(1200.,800.).min_inner_size(360.,480.)
