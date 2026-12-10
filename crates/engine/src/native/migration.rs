@@ -81,7 +81,7 @@ pub fn migrate_librqbit(root:&Path,state:&Path)->Result<usize>{
             tx.execute("INSERT INTO transfers(id,hash,meta,folder,paused,down,up,file_priorities) VALUES(?1,?2,?3,?4,1,0,0,?5)",params![id,e.info_hash,metadata,native_folder.to_str().context("invalid folder")?,serde_json::to_string(&priorities)?])?;
         }
         tx.commit()?;drop(db);
-        std::fs::File::open(&temporary)?.sync_all()?;
+        std::fs::OpenOptions::new().read(true).write(true).open(&temporary)?.sync_all()?;
         // Same directory, no existing target. The daemon's exclusive lock prevents competing migration.
         ensure!(!dest.exists(),"native database appeared during migration");
         std::fs::rename(&temporary,&dest)?;

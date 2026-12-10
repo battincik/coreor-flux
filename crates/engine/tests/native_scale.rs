@@ -23,3 +23,42 @@ async fn ten_thousand_real_native_torrents(){
     // No peers, no payload downloads. Actual engine handles and SQLite records are created.
     drop(e);
 }
+
+#[tokio::test]
+#[ignore="Executed explicitly by the required Linux native scale CI step"]
+async fn concurrent_transfer_load(){
+    use flux_engine::create_native_metainfo;
+    use rlibtorrent::{Session,SettingsPack,settings,AddTorrentParams,TorrentFlags};
+    fn session()->Session{
+        let mut p=SettingsPack::new();p.set_str(settings::strings::LISTEN_INTERFACES,"127.0.0.1:0").unwrap();
+        for key in [settings::bools::ENABLE_DHT,settings::bools::ENABLE_LSD,settings::bools::ENABLE_UPNP,settings::bools::ENABLE_NATPMP]{p.set_bool(key,false).unwrap();}
+        p.set_bool(settings::bools::ALLOW_MULTIPLE_CONNECTIONS_PER_IP,true).unwrap();
+        p.set_int(settings::ints::CONNECTIONS_LIMIT,1000).unwrap();
+        Session::new(&p).unwrap()
+    }
+    async fn wait(mut pred:impl FnMut()->bool){
+        let start=Instant::now();while !pred(){assert!(start.elapsed().as_secs()<90,"concurrent transfer timeout");tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
+    }
+    for count in [1,10,50,100]{
+        let d=tempfile::tempdir().unwrap();let src=d.path().join("src");let dst=d.path().join("dst");std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+        let a=session();let b=session();wait(||a.listen_port()!=0).await;
+        let data:Vec<u8>=(0..262144).map(|n|(n%251)as u8).collect();
+        let mut seeds=Vec::new();let mut receivers=Vec::new();
+        for n in 0..count{
+            let name=format!("fixture-{n}.bin");let path=src.join(&name);std::fs::write(&path,&data).unwrap();
+            let (meta,_)=create_native_metainfo(&path,"v1",vec![],16384,false).unwrap();
+            let mut params=AddTorrentParams::from_bytes(&meta).unwrap();
+            params.set_save_path(src.to_str().unwrap()).unwrap();params.set_flags(params.flags()&!TorrentFlags::AUTO_MANAGED&!TorrentFlags::PAUSED);
+            seeds.push(a.add_torrent(&params).unwrap());
+            params.set_save_path(dst.to_str().unwrap()).unwrap();
+            receivers.push(b.add_torrent(&params).unwrap());
+        }
+        wait(||seeds.iter().all(|h|h.status().is_ok_and(|s|s.is_seeding))).await;
+        let start=Instant::now();
+        for h in &receivers{h.connect_peer("127.0.0.1",a.listen_port(),0,0).unwrap();}
+        wait(||receivers.iter().all(|h|h.status().is_ok_and(|s|s.is_finished))).await;
+        let elapsed=start.elapsed().as_secs_f64();
+        for n in 0..count{assert_eq!(std::fs::read(dst.join(format!("fixture-{n}.bin"))).unwrap(),data);}
+        println!("FLUX_PARALLEL_BENCHMARK torrents={count} bytes={} seconds={elapsed:.3} throughput_mib_s={:.2}",count*data.len(),(count*data.len())as f64/1048576.0/elapsed);
+    }
+}
