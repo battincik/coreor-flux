@@ -146,7 +146,10 @@ class Smoke(unittest.TestCase):
                             ident=added2["id"]
                             until(token,lambda t:t["id"]==ident and t["paused"])
                             self.assertEqual(req(f"/torrents/{ident}/native",{"limits":{"download_kib":512,"upload_kib":128}},token)[0],204)
+                            status,detail=req(f"/torrents/{ident}",token=token)
+                            self.assertEqual(status,200);self.assertEqual(len(detail["files"]),1)
                             self.assertEqual(req(f"/torrents/{ident}/native",{"priorities":[7]},token)[0],204)
+                            self.assertEqual(req(f"/torrents/{ident}/native",{"priorities":[8]},token)[0],400)
                             self.assertEqual(req(f"/torrents/{ident}/forget",{"keep_history":False},token)[0],204)
                     self.assertEqual(req("/files/list",token=token)[0],200)
                     request=urllib.request.Request(f"http://127.0.0.1:{port}/api/files/content?path=fixture.bin",headers={"Authorization":"Bearer "+token,"Range":"bytes=1-3"})

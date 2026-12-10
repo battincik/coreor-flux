@@ -8,6 +8,9 @@ use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::Mutex,time::
 struct Store{db:Connection,handles:HashMap<usize,TorrentHandle>,hashes:HashMap<usize,String>,requested:HashSet<usize>,last:Instant,peers:HashMap<usize,Value>}
 pub struct Engine{session:Session,root:PathBuf,network:NetworkOptions,store:Mutex<Store>,started:Instant,limits:Mutex<SpeedLimits>}
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
+// libtorrent file_flags_t: bit 0 denotes a synthetic padding file.
+fn visible_indices(info:&TorrentInfo)->Vec<usize>{info.files().iter().enumerate().filter_map(|(i,f)|(f.flags&1==0).then_some(i)).collect()}
+fn expand_priorities(info:&TorrentInfo,logical:&[u8])->Result<Vec<u8>>{let indices=visible_indices(info);ensure!(logical.len()==indices.len()&&logical.iter().all(|p|*p<=7),"invalid priorities");let mut full=vec![0;info.files().len()];for(i,p)in indices.into_iter().zip(logical.iter()){full[i]=*p;}Ok(full)}
 fn rates(l:SpeedLimits)->Result<(i32,i32)>{
     l.config()?;Ok((i32::try_from(l.download_kib as u64*1024).context("native limit exceeds signed range")?,i32::try_from(l.upload_kib as u64*1024).context("native limit exceeds signed range")?))
 }
@@ -113,11 +116,11 @@ impl Engine{
     pub async fn pause(&self,id:usize,paused:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if paused{h.pause()?;}else{h.resume()?;}s.db.execute("UPDATE transfers SET paused=?1 WHERE id=?2",params![paused,id])?;Ok(())}
     pub async fn select(&self,id:usize,ids:Vec<usize>)->Result<()>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;
-        let n=info.files().len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&p)?;Ok(())
+        let n=visible_indices(&info).len();ensure!(!ids.is_empty()&&ids.iter().all(|i|*i<n),"invalid selection");let mut p=vec![0;n];for i in ids{p[i]=4;}h.prioritize_files(&expand_priorities(&info,&p)?)?;Ok(())
     }
     pub fn details(&self,id:usize)->Result<Value>{
         let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let Some(info)=h.torrent_info()?else{return Ok(json!({"files":null}))};let p=h.file_priorities()?;
-        Ok(json!({"limits":{"download_kib":h.download_limit()?.max(0)/1024,"upload_kib":h.upload_limit()?.max(0)/1024},"files":info.files().into_iter().enumerate().map(|(i,f)|json!({"name":f.path,"length":f.size,"included":p.get(i).copied().unwrap_or(4)>0,"priority":p.get(i).copied()})).collect::<Vec<_>>(),"trackers":h.trackers()?.into_iter().map(|t|json!({"url":t.url,"tier":t.tier})).collect::<Vec<_>>()}))
+        Ok(json!({"limits":{"download_kib":h.download_limit()?.max(0)/1024,"upload_kib":h.upload_limit()?.max(0)/1024},"files":info.files().into_iter().enumerate().filter(|(_,f)|f.flags&1==0).map(|(i,f)|json!({"name":f.path,"length":f.size,"included":p.get(i).copied().unwrap_or(4)>0,"priority":p.get(i).copied()})).collect::<Vec<_>>(),"trackers":h.trackers()?.into_iter().map(|t|json!({"url":t.url,"tier":t.tier})).collect::<Vec<_>>()}))
     }
     pub fn peers(&self,id:usize)->Result<Value>{
         let mut s=self.lock()?;self.drain(&mut s)?;s.peers.remove(&id);s.handles.get(&id).context("torrent not found")?.post_peer_info()?;
@@ -125,7 +128,7 @@ impl Engine{
         anyhow::bail!("peer snapshot timed out")
     }
     pub fn change_rates(&self,id:usize,l:SpeedLimits)->Result<()>{let(d,u)=rates(l)?;let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.set_download_limit(d)?;h.set_upload_limit(u)?;s.db.execute("UPDATE transfers SET down=?1,up=?2 WHERE id=?3",params![l.download_kib,l.upload_kib,id])?;Ok(())}
-    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;ensure!(p.iter().all(|v|*v<=7)&&p.len()==h.torrent_info()?.context("metadata unavailable")?.files().len(),"invalid priorities");h.prioritize_files(&p)?;Ok(())}
+    pub fn priorities(&self,id:usize,p:Vec<u8>)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;let info=h.torrent_info()?.context("metadata unavailable")?;h.prioritize_files(&expand_priorities(&info,&p)?)?;Ok(())}
     pub fn sequential(&self,id:usize,enabled:bool)->Result<()>{let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;if enabled{h.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}else{h.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD)?;}Ok(())}
     pub fn recheck(&self,id:usize)->Result<()>{let s=self.lock()?;s.handles.get(&id).context("torrent not found")?.force_recheck()?;Ok(())}
     pub fn trackers(&self,id:usize,items:Vec<(String,u8)>)->Result<()>{ensure!(!self.network.disable_trackers,"trackers disabled");let s=self.lock()?;let h=s.handles.get(&id).context("torrent not found")?;h.replace_trackers(&items.into_iter().map(|(url,tier)|Tracker{url,tier}).collect::<Vec<_>>())?;Ok(())}
@@ -145,3 +148,5 @@ pub fn create_metainfo(path:&Path,format:&str,trackers:Vec<String>,piece_length:
     let hash=info.info_hash().to_hex();
     Ok((bytes,hash))
 }
+
+#[cfg(test)]mod tests{use super::*;#[test]fn hybrid_padding_is_not_a_user_file(){let d=tempfile::tempdir().unwrap();let path=d.path().join("fixture.bin");std::fs::write(&path,b"hybrid fixture").unwrap();let (b,_)=create_metainfo(&path,"hybrid",vec![],16384,false).unwrap();let info=TorrentInfo::from_bytes(&b).unwrap();assert_eq!(visible_indices(&info).len(),1);let p=expand_priorities(&info,&[7]).unwrap();assert_eq!(p.len(),info.files().len());assert_eq!(p[visible_indices(&info)[0]],7);assert!(expand_priorities(&info,&[8]).is_err());}}
