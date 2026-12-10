@@ -26,7 +26,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+        timeout-minutes: 8
+        run: |
+          missing=()
+          for p in libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev xvfb xauth dbus-x11; do
+            if ! dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then missing+=("$p"); fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get -o Acquire::Retries=2 update -qq
+            sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends "${missing[@]}"
+          fi
       - uses: actions/cache@v4
         with:
           path: |
@@ -37,17 +46,22 @@ jobs:
           restore-keys: desktop-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-      - if: runner.os == 'Linux'
-        name: Build real desktop qualification binary
+      - name: Build real desktop qualification binary
         timeout-minutes: 8
         run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --features desktop-qualification
-      - if: runner.os == 'Linux'
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - if: runner.os == 'Linux'
-        name: Build daemon and web assets
-        timeout-minutes: 8
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build daemon and web assets
+        timeout-minutes: 12
         run: |
           cargo build -p fluxd
           npm --prefix apps/web install --no-audit --no-fund
@@ -56,6 +70,10 @@ jobs:
         name: Real Linux window lifecycle and autostart qualification
         timeout-minutes: 3
         run: |
-          command -v Xvfb >/dev/null || sudo apt-get install -y xvfb xauth
+          command -v Xvfb >/dev/null
           command -v dbus-run-session >/dev/null
-          dbus-run-session -- xvfb-run -a python3 tests/desktop-qualification.py
+          dbus-run-session -- xvfb-run -a python tests/desktop-qualification.py
+      - if: runner.os != 'Linux'
+        name: Real desktop window lifecycle and autostart qualification
+        timeout-minutes: 3
+        run: python tests/desktop-qualification.py

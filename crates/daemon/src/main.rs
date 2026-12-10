@@ -556,7 +556,7 @@ async fn main()->Result<()> {
         let terminate=async{if let Ok(mut signal)=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){signal.recv().await;}else{std::future::pending::<()>().await;}};
         #[cfg(not(unix))]
         let terminate=std::future::pending::<()>();
-        tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = terminate=>{},_ = async {if managed&&rx.await==Ok(true){return}std::future::pending::<()>().await;}=>{}}
+        tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = terminate=>{},_ = async {if managed&&matches!(rx.await,Ok(true)){return}std::future::pending::<()>().await;}=>{}}
     }).await?;
     remote::stop_managed(&app).await;
     queue_worker.abort();let _=queue_worker.await;
