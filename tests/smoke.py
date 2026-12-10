@@ -296,4 +296,25 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/status",headers=host)[0],200)
                     self.assertEqual(req("/me",token=new,headers=host)[0],401)
                 finally:p.terminate();p.wait(timeout=10)
+    def test_managed_daemon_stdin_shutdown(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+            binary=pathlib.Path(os.environ.get("FLUX_BINARY","target/debug/fluxd"+(".exe" if os.name=="nt" else ""))).resolve()
+            with open(root/"managed.log","w+") as log:
+                p=subprocess.Popen([str(binary),"--port",str(port),"--data",str(root/"data"),"--downloads",str(root/"downloads"),"--shutdown-on-stdin-eof"],stdin=subprocess.PIPE,stdout=log,stderr=log)
+                try:
+                    for _ in range(150):
+                        if p.poll() is not None:self.fail("Managed daemon exited early")
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status",timeout=1) as res:
+                                if res.status==200:break
+                        except OSError:pass
+                        time.sleep(.1)
+                    else:self.fail("Managed daemon startup timed out")
+                    p.stdin.close()
+                    self.assertEqual(p.wait(timeout=15),0)
+                finally:
+                    if p.poll() is None:p.kill();p.wait(timeout=10)
 if __name__=="__main__": unittest.main()

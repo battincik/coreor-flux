@@ -88,3 +88,40 @@ jobs:
       - name: Real daemon smoke tests
         timeout-minutes: 4
         run: FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v
+
+  macos-native:
+    name: Native libtorrent (macOS ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      CARGO_INCREMENTAL: '0'
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native prerequisites
+        timeout-minutes: 5
+        run: |
+          for p in cmake ninja boost openssl@3; do brew list --versions "$p" >/dev/null || brew install "$p"; done
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native
+          key: native-macos-v1-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: native-macos-v1-${{ runner.arch }}-
+      - name: Compile and run native qualification
+        timeout-minutes: 15
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - name: Native engine and daemon
+        timeout-minutes: 8
+        run: |
+          cargo test -p flux-engine --features native-engine --lib
+          cargo build -p fluxd --features native-engine
+          FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v

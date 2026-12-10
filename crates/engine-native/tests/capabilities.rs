@@ -71,3 +71,27 @@ fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
     until(||h.status().is_ok_and(|s|s.is_finished));assert_eq!(std::fs::read(dest.join("fixture.bin")).unwrap(),payload);
     stop.store(true,std::sync::atomic::Ordering::Relaxed);worker.join().unwrap();
 }
+
+#[test]fn sustained_loopback_transfer_benchmark(){
+    use std::io::{Read,Write};
+    const SIZE:usize=64*1024*1024;
+    let root=tempfile::tempdir().unwrap();let src=root.path().join("src");let dst=root.path().join("dst");
+    std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+    let file=src.join("benchmark.bin");
+    let mut out=std::fs::File::create(&file).unwrap();
+    let block:Vec<u8>=(0..1024*1024).map(|i|((i*17+i/16384)%251) as u8).collect();
+    for _ in 0..SIZE/block.len(){out.write_all(&block).unwrap();}out.sync_all().unwrap();drop(out);
+    let metainfo=create(&file,Format::Hybrid,256*1024,false,&[],&[]).unwrap();
+    let seeder=NativeEngine::new(&local(false)).unwrap();until(||seeder.port()!=0);
+    let h=seeder.add(&metainfo,&src,false).unwrap();until(||h.status().is_ok_and(|s|s.is_seeding));
+    let leecher=NativeEngine::new(&local(false)).unwrap();let t=leecher.add(&metainfo,&dst,false).unwrap();
+    let started=Instant::now();t.connect_peer("127.0.0.1",seeder.port(),0,0).unwrap();
+    until(||t.status().is_ok_and(|s|s.is_finished));let elapsed=started.elapsed().as_secs_f64();
+    let mut actual=std::fs::File::open(dst.join("benchmark.bin")).unwrap();let mut buf=vec![0u8;block.len()];
+    for _ in 0..SIZE/block.len(){actual.read_exact(&mut buf).unwrap();assert_eq!(buf,block);}
+    assert_eq!(actual.read(&mut [0u8;1]).unwrap(),0);
+    println!("FLUX_BENCHMARK bytes={SIZE} seconds={elapsed:.3} throughput_mib_s={:.2}",SIZE as f64/1048576.0/elapsed);
+    // CI loopback is not a physical gigabit NIC benchmark; no artificial speed gate.
+    leecher.recheck(&t).unwrap();
+    until(||t.status().is_ok_and(|s|s.is_finished));
+}
