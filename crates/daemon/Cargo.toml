@@ -1,0 +1,39 @@
+[package]
+name = "fluxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+flux-engine = { path = "../engine" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+data-encoding = "2"
+subtle = "2"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+async-stream = "0.3"
+futures-util = "0.3"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rpassword = "7"
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []
+native-engine = ["flux-engine/native-engine"]

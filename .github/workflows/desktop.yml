@@ -1,0 +1,84 @@
+name: Desktop qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/daemon/**'
+      - 'tests/desktop-qualification.py'
+      - 'apps/web/**'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          missing=()
+          for p in libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev xvfb xauth dbus-x11; do
+            if ! dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then missing+=("$p"); fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get -o Acquire::Retries=2 update -qq
+            sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends "${missing[@]}"
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop/src-tauri/target
+          key: desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: desktop-${{ runner.os }}-${{ runner.arch }}-
+      - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+      - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build real desktop qualification binary
+        timeout-minutes: 8
+        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --features desktop-qualification
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build daemon
+        timeout-minutes: 12
+        run: cargo build -p fluxd
+      - name: Install web dependencies
+        working-directory: apps/web
+        timeout-minutes: 4
+        run: npm install --no-audit --no-fund
+      - name: Build web assets
+        working-directory: apps/web
+        timeout-minutes: 3
+        run: npm run build
+      - if: runner.os == 'Linux'
+        name: Real Linux window lifecycle and autostart qualification
+        timeout-minutes: 3
+        run: |
+          command -v Xvfb >/dev/null
+          command -v dbus-run-session >/dev/null
+          dbus-run-session -- xvfb-run -a python tests/desktop-qualification.py
+      - if: runner.os != 'Linux'
+        name: Real desktop window lifecycle and autostart qualification
+        timeout-minutes: 3
+        run: python tests/desktop-qualification.py

@@ -1,0 +1,68 @@
+name: Development checks
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: development-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+      - run: cargo test --workspace
+      - run: cargo check --workspace --all-targets
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build -p fluxd
+      - run: python tests/smoke.py
+      - if: runner.os == 'Linux'
+        name: FFmpeg real stream qualification
+        run: |
+          python -m pip install --no-deps --only-binary=:all: --require-hashes -r tests/requirements-ffmpeg-linux.txt
+          export FLUX_TEST_FFMPEG="$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
+          "$FLUX_TEST_FFMPEG" -version
+          python -u tests/smoke.py Smoke.test_real_ffmpeg_stream
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: runner.os == 'Linux'
+        name: Browser end-to-end qualification
+        timeout-minutes: 8
+        run: |
+          npm --prefix apps/web install --no-audit --no-fund
+          npm --prefix apps/web run build
+          cd apps/web
+          npx playwright install --with-deps chromium
+          FLUX_TEST_HTTPS_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.pull_request.head.sha || github.sha }}/tests/fixtures/hello.torrent" npm run test:e2e
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+      - run: npm install --no-audit --no-fund
+      - run: npm run build

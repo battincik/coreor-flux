@@ -1,0 +1,10 @@
+/target/
+**/target/
+**/node_modules/
+**/dist/
+/data/
+/downloads/
+*.sqlite*
+.env
+
+/.native-ci/

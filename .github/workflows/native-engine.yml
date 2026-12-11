@@ -1,0 +1,325 @@
+name: Native engine qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/engine-native/**'
+      - 'crates/engine/**'
+      - 'crates/daemon/**'
+      - 'tests/**'
+      - 'scripts/ci/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/native-engine.yml'
+  workflow_dispatch:
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  libtorrent:
+    name: libtorrent v2/hybrid/WebSeed qualification (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      RLT_PREBUILT_DIR: ${{ github.workspace }}/.native-ci
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        timeout-minutes: 3
+        run: |
+          if ! command -v ninja >/dev/null || ! test -f /usr/include/boost/asio.hpp || ! test -f /usr/include/openssl/ssl.h; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libboost-dev libssl-dev
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: native-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: native-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Resolve pinned native sources and ABI cache key
+        id: abi
+        timeout-minutes: 3
+        run: bash scripts/ci/native-prebuild.sh resolve
+      - name: Restore native static libraries
+        id: native
+        uses: actions/cache/restore@v4
+        with:
+          path: .native-ci
+          key: flux-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}
+      - name: Build native libraries once (cold cache)
+        if: steps.native.outputs.cache-hit != 'true'
+        timeout-minutes: 12
+        run: bash scripts/ci/native-prebuild.sh build
+      - name: Verify static libraries
+        run: bash scripts/ci/native-prebuild.sh verify
+      - name: Save native libraries immediately
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .native-ci
+          key: flux-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}
+      - name: Restore Rust build cache
+        uses: actions/cache@v4
+        with:
+          path: target/native
+          key: native-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: |
+            native-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.abi.outputs.key }}-
+      - name: Compile qualification tests
+        timeout-minutes: 5
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml --no-run
+      - name: Run protocol qualification
+        timeout-minutes: 5
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - if: matrix.os == 'ubuntu-24.04'
+        name: Isolated multicast LSD and trusted HTTPS tracker qualification
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          certdir="$(mktemp -d)"
+          ns1="flux-lsd-a"
+          ns2="flux-lsd-b"
+          shared="$(mktemp -d)"
+          seed_pid=""
+          cleanup(){ if [ -n "$seed_pid" ]; then sudo kill "$seed_pid" 2>/dev/null || true; fi; sudo ip netns del "$ns1" 2>/dev/null || true; sudo ip netns del "$ns2" 2>/dev/null || true; sudo rm -rf "$shared"; rm -rf "$certdir"; }
+          trap cleanup EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Flux-Test-CA -keyout "$certdir/ca.key" -out "$certdir/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 -keyout "$certdir/server.key" -out "$certdir/server.csr"
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$certdir/extensions"
+          openssl x509 -req -in "$certdir/server.csr" -CA "$certdir/ca.pem" -CAkey "$certdir/ca.key" -CAcreateserial -days 1 -extfile "$certdir/extensions" -out "$certdir/server.pem"
+          SSL_CERT_FILE="$certdir/ca.pem" FLUX_TEST_TLS_CERT="$certdir/server.pem" FLUX_TEST_TLS_KEY="$certdir/server.key" cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities https_tracker_discovery -- --ignored --exact --nocapture
+          binary="$(cargo test --manifest-path crates/engine-native/Cargo.toml --test capabilities --no-run --message-format=json | python3 -c 'import json,sys; print(next(x["executable"] for l in sys.stdin for x in [json.loads(l)] if x.get("executable") and x.get("target",{}).get("name")=="capabilities"))')"
+          test -x "$binary"
+          sudo ip netns add "$ns1"
+          sudo ip netns add "$ns2"
+          sudo ip link add fluxa type veth peer name fluxb
+          sudo ip link set fluxa netns "$ns1"
+          sudo ip link set fluxb netns "$ns2"
+          sudo ip -n "$ns1" link set lo up
+          sudo ip -n "$ns2" link set lo up
+          sudo ip -n "$ns1" addr add 10.77.0.1/24 dev fluxa
+          sudo ip -n "$ns2" addr add 10.77.0.2/24 dev fluxb
+          sudo ip -n "$ns1" link set fluxa up multicast on
+          sudo ip -n "$ns2" link set fluxb up multicast on
+          sudo ip -n "$ns1" route add 239.192.152.143/32 dev fluxa
+          sudo ip -n "$ns2" route add 239.192.152.143/32 dev fluxb
+          sudo ip netns exec "$ns1" env FLUX_LSD_BIND=10.77.0.1 FLUX_LSD_ROLE=seed FLUX_LSD_SHARED="$shared" "$binary" --ignored --exact lsd_fixture_discovery --nocapture > "$certdir/seed.log" 2>&1 &
+          seed_pid=$!
+          for i in {1..100}; do if sudo test -f "$shared/ready"; then break; fi; sleep .1; done
+          sudo test -f "$shared/ready" || { cat "$certdir/seed.log"; exit 1; }
+          sudo ip netns exec "$ns2" env FLUX_LSD_BIND=10.77.0.2 FLUX_LSD_ROLE=receive FLUX_LSD_SHARED="$shared" "$binary" --ignored --exact lsd_fixture_discovery --nocapture
+          wait "$seed_pid"
+          seed_pid=""
+          cat "$certdir/seed.log"
+      - name: Compile and run native engine unit tests
+        timeout-minutes: 5
+        run: cargo test -p flux-engine --features native-engine --lib -- --nocapture
+      - name: Build actual native daemon
+        timeout-minutes: 5
+        run: cargo build -p fluxd --features native-engine
+      - name: Real daemon smoke tests
+        timeout-minutes: 4
+        run: FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v
+      - if: matrix.os == 'ubuntu-24.04'
+        name: Real 10,000 native torrent scale qualification
+        timeout-minutes: 8
+        run: cargo test -p flux-engine --features native-engine --test native_scale -- --ignored --nocapture --test-threads=1
+      - if: matrix.os == 'ubuntu-24.04'
+        name: Real librqbit to native daemon migration
+        timeout-minutes: 8
+        run: |
+          cp "$CARGO_TARGET_DIR/debug/fluxd" "$RUNNER_TEMP/fluxd-native"
+          cargo build -p fluxd --no-default-features
+          FLUX_LEGACY_BINARY="$CARGO_TARGET_DIR/debug/fluxd" FLUX_NATIVE_BINARY="$RUNNER_TEMP/fluxd-native" python3 -u tests/native-migration.py
+
+  macos-native:
+    name: Native libtorrent (macOS ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      CARGO_INCREMENTAL: '0'
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native prerequisites
+        timeout-minutes: 8
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          for p in cmake ninja openssl@3; do brew list --versions "$p" >/dev/null || brew install "$p"; done
+          openssl_root="$(brew --prefix openssl@3)"
+          test -f "$openssl_root/include/openssl/ssl.h"
+          echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
+          if [ "$(uname -m)" = x86_64 ]; then
+            # libtorrent uses Boost headers. Avoid unsupported Intel Homebrew builds.
+            archive="$RUNNER_TEMP/boost_1_89_0.tar.gz"
+            curl --fail --location --retry 2 --max-time 180 -o "$archive" https://archives.boost.io/release/1.89.0/source/boost_1_89_0.tar.gz
+            echo "9de758db755e8330a01d995b0a24d09798048400ac25c03fc5ea9be364b13c93  $archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$RUNNER_TEMP" boost_1_89_0/boost
+            boost_root="$RUNNER_TEMP/boost_1_89_0"
+          else
+            brew list --versions boost >/dev/null || brew install boost
+            boost_root="$(brew --prefix boost)"
+          fi
+          test -f "$boost_root/boost/version.hpp" || test -f "$boost_root/include/boost/version.hpp"
+          echo "BOOST_ROOT=$boost_root" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$boost_root;$openssl_root" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native
+          key: native-macos-v2-${{ runner.arch }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: native-macos-v2-${{ runner.arch }}-
+      - name: Compile and run native qualification
+        timeout-minutes: 15
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - name: Native engine and daemon
+        timeout-minutes: 8
+        run: |
+          cargo test -p flux-engine --features native-engine --lib
+          cargo build -p fluxd --features native-engine
+          FLUX_BINARY="$CARGO_TARGET_DIR/debug/fluxd" python3 -u tests/smoke.py -v
+
+  windows-native:
+    name: Native libtorrent (Windows ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            triplet: x64-windows-static-md
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            triplet: arm64-windows-static-md
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      RLT_PREBUILT_DIR: ${{ github.workspace }}/.native-ci
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+      FLUX_VCPKG_TRIPLET: ${{ matrix.triplet }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Prepare vcpkg and native ABI key
+        id: abi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          if (!$vcpkg) { $vcpkg = $env:VCPKG_ROOT }
+          if (!$vcpkg -or !(Test-Path "$vcpkg/vcpkg.exe")) { throw 'vcpkg is unavailable' }
+          $revision = git -C $vcpkg rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve vcpkg revision' }
+          "FLUX_VCPKG=$vcpkg" >> $env:GITHUB_ENV
+          "key=$revision-$env:VCToolsVersion-${{ matrix.triplet }}" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: windows-vcpkg-v1-${{ steps.abi.outputs.key }}
+      - name: Install native dependencies
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference='Stop'
+          & "$env:FLUX_VCPKG/vcpkg.exe" install --triplet $env:FLUX_VCPKG_TRIPLET boost-asio boost-chrono boost-config boost-crc boost-date-time boost-iterator boost-logic boost-multi-index boost-multiprecision boost-pool boost-random boost-scope-exit boost-system boost-variant openssl
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency installation failed' }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native
+          key: windows-native-rust-v1-${{ steps.abi.outputs.key }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'crates/**/*.rs') }}
+          restore-keys: windows-native-rust-v1-${{ steps.abi.outputs.key }}-
+      - name: Resolve native source
+        id: native-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $meta = cargo metadata --manifest-path crates/engine-native/Cargo.toml --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $sys = @($meta.packages | Where-Object { $_.name -eq 'frostwire-rlibtorrent-sys' -and $_.version -eq '0.2.0' })
+          if ($sys.Count -ne 1) { throw 'Expected exactly one pinned native source' }
+          $source = Split-Path $sys[0].manifest_path
+          "FLUX_RLT_SOURCE=$source" >> $env:GITHUB_ENV
+          $hash = (Get-FileHash "$source/libtorrent/REVISION").Hash
+          "key=$hash" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        id: native-cache
+        with:
+          path: .native-ci
+          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+      - name: Build native C++ once (MSVC)
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference='Stop'
+          $prefix = "$env:FLUX_VCPKG/installed/$env:FLUX_VCPKG_TRIPLET"
+          $ssl = "$prefix/lib/libssl.lib"
+          $crypto = "$prefix/lib/libcrypto.lib"
+          if (!(Test-Path $ssl) -or !(Test-Path $crypto)) { throw 'OpenSSL static libraries missing' }
+          cmake -S "$env:FLUX_RLT_SOURCE/native" -B "$env:RLT_PREBUILT_DIR" -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_TOOLCHAIN_FILE=$env:FLUX_VCPKG/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$env:FLUX_VCPKG_TRIPLET" "-DRLT_LIBTORRENT_DIR=$env:FLUX_RLT_SOURCE/libtorrent" "-DRLT_LT_REVISION=$(Get-Content "$env:FLUX_RLT_SOURCE/libtorrent/REVISION")" "-DRLT_WEBTORRENT=OFF" "-Dstatic_runtime=OFF" "-DOPENSSL_ROOT_DIR=$prefix" "-DOPENSSL_SSL_LIBRARY=$ssl" "-DOPENSSL_CRYPTO_LIBRARY=$crypto" "-DOPENSSL_USE_STATIC_LIBS=TRUE" "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build "$env:RLT_PREBUILT_DIR" --target rlt --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
+      - name: Verify native static libraries and link aliases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if (!(Test-Path "$env:RLT_PREBUILT_DIR/rlt.lib") -or !(Test-Path "$env:RLT_PREBUILT_DIR/libtorrent/torrent-rasterbar.lib")) { throw 'Native libraries missing' }
+          # Upstream build.rs strips the lib prefix from OpenSSL's filename.
+          $lib = "$env:FLUX_VCPKG/installed/$env:FLUX_VCPKG_TRIPLET/lib"
+          Copy-Item "$lib/libssl.lib" "$lib/ssl.lib" -Force
+          Copy-Item "$lib/libcrypto.lib" "$lib/crypto.lib" -Force
+      - uses: actions/cache/save@v4
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        with:
+          path: .native-ci
+          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+      - name: Actual protocol qualification
+        shell: pwsh
+        timeout-minutes: 8
+        run: cargo test --manifest-path crates/engine-native/Cargo.toml -- --test-threads=1 --nocapture
+      - name: Native engine and daemon smoke
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          cargo test -p flux-engine --features native-engine --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p fluxd --features native-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:FLUX_BINARY="$env:CARGO_TARGET_DIR/$env:CARGO_BUILD_TARGET/debug/fluxd.exe"
+          python -u tests/smoke.py -v
