@@ -78,6 +78,12 @@ try{
  await entry.getByRole('button',{name:'Open folder',exact:true}).click();
  assert.equal((await opened).status(),200);
  await page.getByRole('heading',{name:'Files & media · /existing',exact:true}).waitFor();
+ await page.getByRole('navigation',{name:'Folder path'}).getByRole('button',{name:'/',exact:true}).click();
+ await page.getByRole('heading',{name:'Files & media · /',exact:true}).waitFor();
+ await page.getByLabel('Search this folder',{exact:true}).fill('no-match-xyz');
+ await entry.waitFor({state:'hidden'});
+ await page.getByLabel('Search this folder',{exact:true}).fill('existing');
+ await entry.waitFor({state:'visible'});
  // Exercise the real history export path, not just CSV formatting.
  const torrent=page.getByTestId('transfer-row').filter({has:page.getByText('fixture.bin',{exact:true})});
  await torrent.getByRole('button',{name:'Remove torrent',exact:true}).click();

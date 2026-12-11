@@ -129,23 +129,34 @@ fn subtitle_text(path:&str,file:std::fs::File)->anyhow::Result<String>{
     Ok(out)
 }
 fn mime(path:&str)->Option<&'static str>{match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str(){"mp4"|"m4v"=>Some("video/mp4"),"webm"=>Some("video/webm"),"mp3"=>Some("audio/mpeg"),"wav"=>Some("audio/wav"),"ogg"|"oga"=>Some("audio/ogg"),"m4a"=>Some("audio/mp4"),"flac"=>Some("audio/flac"),"png"=>Some("image/png"),"jpg"|"jpeg"=>Some("image/jpeg"),"webp"=>Some("image/webp"),"gif"=>Some("image/gif"),_=>None}}
+fn disposition(path:&str,inline:bool)->String{
+    let name=path.rsplit('/').next().unwrap_or("download");
+    let mut encoded=String::new();
+    for byte in name.bytes(){
+        if byte.is_ascii_alphanumeric()||matches!(byte,b'-'|b'_'|b'.'|b'~'){encoded.push(char::from(byte));}
+        else{encoded.push_str(&format!("%{byte:02X}"));}
+    }
+    format!("{}; filename=\"download\"; filename*=UTF-8''{}",if inline{"inline"}else{"attachment"},encoded)
+}
 pub async fn content(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Response>{
     let u=authorize(&app,&h)?;
     if q.transcode{if q.subtitle||!matches!(Path::new(&q.path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mkv"|"webm"|"mp4"|"m4v"|"avi"|"ts"){return Err(invalid(()))}let app2=app.clone();let file=tokio::task::spawn_blocking(move||open_file(root(&app2,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;return super::transcode::stream(&app,file).await}
     if q.subtitle{let path=q.path;let text=tokio::task::spawn_blocking(move||{let file=open_file(root(&app,&u)?,&path)?;subtitle_text(&path,file)}).await.map_err(internal)?.map_err(invalid)?;return Ok(([(header::CONTENT_TYPE,"text/vtt; charset=utf-8")],text).into_response())}
+    let disposition=disposition(&q.path,q.inline);
     let content_type=if q.inline{mime(&q.path).ok_or_else(||invalid(()))?}else{"application/octet-stream"};
     let file=tokio::task::spawn_blocking(move||open_file(root(&app,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;
     let size=file.metadata().map_err(internal)?.len();
     let raw=h.get(header::RANGE).map(|v|v.to_str().map_err(invalid)).transpose()?;
     let Some((start,len,partial))=range(raw,size)else{return Ok((StatusCode::RANGE_NOT_SATISFIABLE,[(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response())};
     let mut file=tokio::fs::File::from_std(file);file.seek(std::io::SeekFrom::Start(start)).await.map_err(internal)?;
-    let mut b=Response::builder().status(if partial{StatusCode::PARTIAL_CONTENT}else{StatusCode::OK}).header(header::CONTENT_TYPE,content_type).header(header::CONTENT_LENGTH,len.to_string()).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_DISPOSITION,if q.inline{"inline"}else{"attachment"});
+    let mut b=Response::builder().status(if partial{StatusCode::PARTIAL_CONTENT}else{StatusCode::OK}).header(header::CONTENT_TYPE,content_type).header(header::CONTENT_LENGTH,len.to_string()).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_DISPOSITION,disposition);
     if partial{b=b.header(header::CONTENT_RANGE,format!("bytes {}-{}/{size}",start,start+len-1));}
     b.body(Body::from_stream(ReaderStream::new(file.take(len)))).map_err(internal)
 }
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn srt_to_vtt(){let d=tempfile::tempdir().unwrap();let p=d.path().join("x.srt");std::fs::write(&p,"1\r\n00:00:01,000 --> 00:00:02,500\r\nhello\r\n").unwrap();assert_eq!(subtitle_text("x.srt",std::fs::File::open(p).unwrap()).unwrap(),"WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nhello\n\n");}
+    #[test]fn safe_download_filename(){assert_eq!(disposition("folder/Film Türkçe.mp4",false),"attachment; filename=\"download\"; filename*=UTF-8''Film%20T%C3%BCrk%C3%A7e.mp4");assert!(!disposition("x\r\n\".bin",false).contains('\n'));}
     #[test]fn bounded_ranges(){assert_eq!(range(None,10),Some((0,10,false)));assert_eq!(range(Some("bytes=2-5"),10),Some((2,4,true)));assert_eq!(range(Some("bytes=-3"),10),Some((7,3,true)));assert_eq!(range(Some("bytes=9-"),10),Some((9,1,true)));assert_eq!(range(Some("bytes=10-"),10),None);assert_eq!(range(Some("bytes=0-1,3-4"),10),None);assert_eq!(range(Some("bytes=-0"),10),None);}
     #[test]fn rejects_unsafe_paths(){for p in ["../x","/x","a/../b","C:/x","a\\b","a//b"]{assert!(parts(p).is_err());}assert!(parts("a/b.mp4").is_ok());assert_eq!(mime("evil.svg"),None);}
     #[cfg(unix)]#[test]fn denies_symlink(){let d=tempfile::tempdir().unwrap();let outside=tempfile::tempdir().unwrap();std::fs::write(outside.path().join("x"),b"x").unwrap();std::os::unix::fs::symlink(outside.path(),d.path().join("link")).unwrap();let dir=Dir::open_ambient_dir(d.path(),ambient_authority()).unwrap();assert!(open_file(dir,"link/x").is_err());}

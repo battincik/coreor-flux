@@ -162,7 +162,7 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/files/list",token=token)[0],200)
                     request=urllib.request.Request(f"http://127.0.0.1:{port}/api/files/content?path=fixture.bin",headers={"Authorization":"Bearer "+token,"Range":"bytes=1-3"})
                     with urllib.request.urlopen(request,timeout=10) as response:
-                        self.assertEqual(response.status,206);self.assertEqual(response.read(),b"ell");self.assertEqual(response.headers["Content-Range"],"bytes 1-3/5")
+                        self.assertEqual(response.status,206);self.assertEqual(response.read(),b"ell");self.assertEqual(response.headers["Content-Range"],"bytes 1-3/5");self.assertIn("filename*=UTF-8''fixture.bin",response.headers["Content-Disposition"])
                     self.assertEqual(req("/files/list?path=../data",token=token)[0],400)
                     status,created=req("/users",{"username":"operator1","password":"operator-password-123","role":"operator"},token);self.assertEqual(status,200);uid=created["id"]
                     status,result=req("/login",{"username":"operator1","password":"operator-password-123"});self.assertEqual(status,200);operator=result["token"]

@@ -114,3 +114,5 @@ At eab2846 development and desktop qualification passed, as did five native plat
 CI evidence: c41ba53 passed all three workflows and all six native architecture jobs. Per project direction, continue Phase 3 while native default selection and physical LAN acceptance remain open.
 
 Phase 3: all successful file/media responses now hold a shared 16-transfer permit and revalidate session authorization once per second during response polling, including idle producer waits. Applies to direct downloads, Range, subtitles, and FFmpeg bodies. Revocation terminates the stream; bytes already buffered by OS/proxy cannot be recalled. Real remote-disable in-flight download smoke added. CI pending.
+
+Phase 3 file browser: accessible breadcrumb navigation, current-directory name search (limited to the returned listing), visible result count, reset on directory change, RFC 5987 UTF-8 attachment names, header-injection unit regression and real browser navigation/search assertions. CI pending.
