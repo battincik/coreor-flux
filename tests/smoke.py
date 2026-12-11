@@ -182,6 +182,10 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/media/position",{"path":"movie.mp4","seconds":12},operator)[0],204)
                     self.assertEqual(req("/media/position?path=movie.mp4",token=operator),(200,{"seconds":12}))
                     self.assertEqual(req("/media/position?path=movie.mp4",token=token),(200,{"seconds":0}))
+                    self.assertEqual(req("/media/recent",token=operator)[1]["items"][0]["path"],"movie.mp4")
+                    self.assertEqual(req("/media/recent",token=token),(200,{"items":[]}))
+                    self.assertEqual(req("/media/position",{"path":"movie.mp4","seconds":0},operator)[0],204)
+                    self.assertEqual(req("/media/recent",token=operator),(200,{"items":[]}))
                     status,result=req("/keys",{"label":"monitor","days":1,"remote":False,"password":"operator-password-123"},operator);self.assertEqual(status,200);key=result["key"]
                     self.assertEqual(req("/torrents",token=key),(200,{"torrents":[]}))
                     self.assertEqual(req("/torrents",{"magnet":"magnet:?xt=urn:btih:0000000000000000000000000000000000000000","folder":"","paused":True},key)[0],403)
@@ -323,11 +327,11 @@ class Smoke(unittest.TestCase):
                     with open(root/"downloads"/"revocation.bin","wb") as fixture:fixture.truncate(transfer_size)
                     transfer=socket.socket();transfer.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,16384);transfer.settimeout(10)
                     transfer.connect(("127.0.0.1",port))
-                    transfer.sendall((f"GET /api/files/content?path=revocation.bin HTTP/1.1\\r\\nHost: flux.example.test\\r\\nAuthorization: Bearer {new}\\r\\nConnection: close\\r\\n\\r\\n").encode())
+                    transfer.sendall((f"GET /api/files/content?path=revocation.bin HTTP/1.1\r\nHost: flux.example.test\r\nAuthorization: Bearer {new}\r\nConnection: close\r\n\r\n").encode())
                     try:
                         with transfer.makefile("rb") as stream:
                             self.assertIn(b"200",stream.readline())
-                            while stream.readline() not in (b"\\r\\n",b""):pass
+                            while stream.readline() not in (b"\r\n",b""):pass
                             first=stream.read(1024);self.assertEqual(len(first),1024)
                             self.assertEqual(req("/remote/enabled",{"enabled":False},new,same)[0],204)
                             time.sleep(1.2)

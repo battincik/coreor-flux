@@ -100,6 +100,25 @@ pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->Api
 }
 fn is_media(path:&str)->bool{mime(path).is_some_and(|v|v.starts_with("audio/")||v.starts_with("video/"))}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Position{path:String,seconds:u64}
+pub async fn recent(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
+    let u=authorize(&app,&h)?;
+    let rows={
+        let db=app.0.db.lock().map_err(internal)?;
+        let mut stmt=db.prepare("SELECT path,seconds,updated FROM media_positions WHERE user_id=?1 AND seconds>0 ORDER BY updated DESC,path LIMIT 100").map_err(internal)?;
+        let rows=stmt.query_map([u.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,i64>(2)?))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+        rows
+    };
+    let items=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<Value>>{
+        let mut items=Vec::new();
+        for (path,seconds,updated) in rows{
+            if is_media(&path)&&open_file(root(&app,&u)?,&path).is_ok(){
+                items.push(json!({"path":path,"seconds":seconds,"updated":updated}));
+            }
+        }
+        Ok(items)
+    }).await.map_err(internal)?.map_err(invalid)?;
+    Ok(Json(json!({"items":items})))
+}
 pub async fn position(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Json<Value>>{
     let u=authorize(&app,&h)?;if !is_media(&q.path)||parts(&q.path).map_err(invalid)?.is_empty(){return Err(invalid(()))}
     let db=app.0.db.lock().map_err(internal)?;let seconds:Option<u64>=db.query_row("SELECT seconds FROM media_positions WHERE user_id=?1 AND path=?2",params![u.id,q.path],|r|r.get(0)).optional().map_err(internal)?;
