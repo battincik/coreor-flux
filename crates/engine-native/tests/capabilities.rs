@@ -10,6 +10,7 @@ fn local(webseed:bool)->SettingsPack{
     if webseed{p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();}
     p
 }
+#[track_caller]
 fn until(mut f:impl FnMut()->bool){let start=Instant::now();while !f(){assert!(start.elapsed()<Duration::from_secs(60),"operation timed out");std::thread::sleep(Duration::from_millis(100));}}
 fn verify_bytes(path:&Path,expected:&[u8]){
     let actual=std::fs::read(path).unwrap();
@@ -51,7 +52,7 @@ fn verify_transfer(format:Format,want_v1:bool,want_v2:bool,magnet:bool){
     e.recheck(&h).unwrap();
 }
 fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.set_nonblocking(false)?;s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader=BufReader::new(s.try_clone()?);
     let mut request=String::new();if reader.read_line(&mut request)?==0{return Ok(())}
     let mut range=None;
@@ -89,7 +90,7 @@ fn serve(mut s:TcpStream,content:&[u8])->std::io::Result<()>{
     let metainfo=create(&file,Format::Hybrid,256*1024,false,&[],&[]).unwrap();
     let seeder=NativeEngine::new(&local(false)).unwrap();until(||seeder.port()!=0);
     let h=seeder.add(&metainfo,&src,false).unwrap();until(||h.status().is_ok_and(|s|s.is_seeding));
-    let leecher=NativeEngine::new(&local(false)).unwrap();let t=leecher.add(&metainfo,&dst,false).unwrap();
+    let leecher=NativeEngine::new(&local(false)).unwrap();until(||leecher.port()!=0);let t=leecher.add(&metainfo,&dst,false).unwrap();
     let started=Instant::now();t.connect_peer("127.0.0.1",seeder.port(),0,0).unwrap();
     until(||t.status().is_ok_and(|s|s.is_finished));leecher.flush(&t).unwrap();let elapsed=started.elapsed().as_secs_f64();
     let mut actual=std::fs::File::open(dst.join("benchmark.bin")).unwrap();let mut buf=vec![0u8;block.len()];
@@ -114,7 +115,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let meta=create(&file,Format::V1,16384,false,&[],&[]).unwrap();
     let a=NativeEngine::new(&transport_settings(tcp,utp,ipv6)).unwrap();until(||a.port()!=0);
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
-    let b=NativeEngine::new(&transport_settings(tcp,utp,ipv6)).unwrap();
+    let b=NativeEngine::new(&transport_settings(tcp,utp,ipv6)).unwrap();until(||b.port()!=0);
     let h=b.add(&meta,&dst,false).unwrap();
     h.connect_peer(if ipv6{"::1"}else{"127.0.0.1"},a.port(),0,0).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
@@ -138,6 +139,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
         let deadline=Instant::now()+Duration::from_secs(75);
         while !signal.load(Ordering::Relaxed)&&Instant::now()<deadline{
             let Ok((mut socket,_))=server.accept()else{std::thread::sleep(Duration::from_millis(20));continue};
+            if socket.set_nonblocking(false).is_err(){continue}
             let _=socket.set_read_timeout(Some(Duration::from_secs(2)));let _=socket.set_write_timeout(Some(Duration::from_secs(2)));
             let mut request=String::new();let mut reader=BufReader::new(&mut socket);
             if reader.read_line(&mut request).is_err(){continue}
@@ -158,7 +160,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let mut p=transport_settings(true,false,false);p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();
     let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);port.store(a.port(),Ordering::Relaxed);
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
-    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    let b=NativeEngine::new(&p).unwrap();until(||b.port()!=0);let h=b.add(&meta,&dst,false).unwrap();
     // No manual peer, DHT or LSD. The private torrent discovers its seed through HTTP announce.
     until(||h.status().is_ok_and(|s|s.is_finished));
     b.flush(&h).unwrap();verify_bytes(&dst.join("private.bin"),&payload);
@@ -194,7 +196,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
     let mut p=transport_settings(true,false,false);p.set_bool(settings::bools::SSRF_MITIGATION,false).unwrap();
     let a=NativeEngine::new(&p).unwrap();until(||a.port()!=0);port.store(a.port(),Ordering::Relaxed);
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
-    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    let b=NativeEngine::new(&p).unwrap();until(||b.port()!=0);let h=b.add(&meta,&dst,false).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));b.flush(&h).unwrap();verify_bytes(&dst.join("udp.bin"),&payload);
     assert!(count.load(Ordering::Relaxed)>=2);stop.store(true,Ordering::Relaxed);worker.join().unwrap();
 }
@@ -302,7 +304,7 @@ fn transfer_transport(tcp:bool,utp:bool,ipv6:bool){
         let start=Instant::now();while !signal.load(Ordering::Relaxed)&&start.elapsed()<Duration::from_secs(60){std::thread::sleep(Duration::from_millis(50));}
         Ok(())
     });
-    let b=NativeEngine::new(&transport_settings(true,false,false)).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    let b=NativeEngine::new(&transport_settings(true,false,false)).unwrap();until(||b.port()!=0);let h=b.add(&meta,&dst,false).unwrap();
     // The relay has no payload and only advertises the seeder through BEP 11.
     h.connect_peer("127.0.0.1",relay.port(),0,0).unwrap();
     let deadline=Instant::now()+Duration::from_secs(60);
@@ -371,7 +373,7 @@ fn https_tracker_discovery(){
     let port:u16=line.trim().parse().expect("HTTPS tracker failed to start");
     let meta=create(&file,Format::V1,16384,true,&[format!("https://127.0.0.1:{port}/announce")],&[]).unwrap();
     let seed=a.add(&meta,&src,false).unwrap();until(||seed.status().is_ok_and(|s|s.is_seeding));
-    let b=NativeEngine::new(&p).unwrap();let h=b.add(&meta,&dst,false).unwrap();
+    let b=NativeEngine::new(&p).unwrap();until(||b.port()!=0);let h=b.add(&meta,&dst,false).unwrap();
     until(||h.status().is_ok_and(|s|s.is_finished));
     b.flush(&h).unwrap();verify_bytes(&dst.join("tls.bin"),&payload);
 }
