@@ -318,7 +318,28 @@ class Smoke(unittest.TestCase):
                     self.assertEqual(req("/logout",{},new,same)[0],204)
                     status,body,_=req("/login",{"password":"new-password-test-456"},headers=same);self.assertEqual(status,200);new=body["token"]
                     self.assertEqual(req("/me",token=new)[0],401)
-                    self.assertEqual(req("/remote/enabled",{"enabled":False},new,same)[0],204)
+                    # A real response must stop after remote access is revoked, not just reject new requests.
+                    transfer_size=64*1024*1024
+                    with open(root/"downloads"/"revocation.bin","wb") as fixture:fixture.truncate(transfer_size)
+                    transfer=socket.socket();transfer.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,16384);transfer.settimeout(10)
+                    transfer.connect(("127.0.0.1",port))
+                    transfer.sendall((f"GET /api/files/content?path=revocation.bin HTTP/1.1\\r\\nHost: flux.example.test\\r\\nAuthorization: Bearer {new}\\r\\nConnection: close\\r\\n\\r\\n").encode())
+                    try:
+                        with transfer.makefile("rb") as stream:
+                            self.assertIn(b"200",stream.readline())
+                            while stream.readline() not in (b"\\r\\n",b""):pass
+                            first=stream.read(1024);self.assertEqual(len(first),1024)
+                            self.assertEqual(req("/remote/enabled",{"enabled":False},new,same)[0],204)
+                            time.sleep(1.2)
+                            received=len(first)
+                            try:
+                                while received<transfer_size:
+                                    chunk=stream.read(65536)
+                                    if not chunk:break
+                                    received+=len(chunk)
+                            except ConnectionResetError:pass
+                            self.assertLess(received,transfer_size,"revoked transfer delivered complete payload")
+                    finally:transfer.close()
                     self.assertEqual(req("/status",headers=host)[0],403)
                     status,body,_=req("/login",{"password":"new-password-test-456"});self.assertEqual(status,200);local=body["token"]
                     self.assertFalse(req("/remote/status",token=local)[1]["enabled"])
