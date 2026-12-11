@@ -84,6 +84,8 @@ try{
  await entry.waitFor({state:'hidden'});
  await page.getByLabel('Search this folder',{exact:true}).fill('existing');
  await entry.waitFor({state:'visible'});
+ await page.getByLabel('Sort files',{exact:true}).selectOption('size');
+ await entry.waitFor({state:'visible'});
  // Exercise the real history export path, not just CSV formatting.
  const torrent=page.getByTestId('transfer-row').filter({has:page.getByText('fixture.bin',{exact:true})});
  await torrent.getByRole('button',{name:'Remove torrent',exact:true}).click();
