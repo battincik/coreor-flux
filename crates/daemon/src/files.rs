@@ -81,21 +81,35 @@ pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->Api
     let u=authorize(&app,&h)?;if u.role=="viewer"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
     let _guard=app.0.mutations.lock().await;
     let source=protected_path(&app,&u,&b.path).map_err(invalid)?;
-    let target=if b.action=="rename"{let name=b.new_name.as_deref().ok_or_else(||invalid(()))?;if parts(name).map_err(invalid)?.len()!=1{return Err(invalid(()))}let mut path=b.path.split('/').collect::<Vec<_>>();path.pop();path.push(name);Some(protected_path(&app,&u,&path.join("/")).map_err(invalid)?)}else if b.action=="move"{let path=b.new_name.as_deref().ok_or_else(||invalid(()))?;let target=protected_path(&app,&u,path).map_err(invalid)?;if overlaps(&source,&target){return Err(invalid(()))}Some(target)}else if b.action=="delete"&&b.new_name.is_none(){None}else{return Err(invalid(()))};
+    let target=if b.action=="rename"{let name=b.new_name.as_deref().ok_or_else(||invalid(()))?;if parts(name).map_err(invalid)?.len()!=1{return Err(invalid(()))}let mut path=b.path.split('/').collect::<Vec<_>>();path.pop();path.push(name);Some(protected_path(&app,&u,&path.join("/")).map_err(invalid)?)}else if matches!(b.action.as_str(),"move"|"copy"){let path=b.new_name.as_deref().ok_or_else(||invalid(()))?;let target=protected_path(&app,&u,path).map_err(invalid)?;if overlaps(&source,&target){return Err(invalid(()))}Some(target)}else if b.action=="delete"&&b.new_name.is_none(){None}else{return Err(invalid(()))};
     // Conservative: never move/delete a torrent's configured directory, its contents or an ancestor.
     if let Some(engine)=app.0.engine.lock().await.clone(){for t in engine.list(){let folder=t.folder;
         if overlaps(&source,&folder)||target.as_ref().is_some_and(|p|overlaps(p,&folder)){return Err(ErrCode(StatusCode::CONFLICT,"file_in_use"))}
     }}
-    let actor=u.id;let app2=app.clone();let event=match b.action.as_str(){"move"=>"file_moved","rename"=>"file_renamed",_=>"file_deleted"};
+    let actor=u.id;let app2=app.clone();let event=match b.action.as_str(){"copy"=>"file_copied","move"=>"file_moved","rename"=>"file_renamed",_=>"file_deleted"};
     tokio::task::spawn_blocking(move||->anyhow::Result<()>{
         let p=parts(&b.path)?;let(name,parents)=p.split_last().ok_or_else(||anyhow::anyhow!("empty source"))?;let dir=walk(root(&app2,&u)?,parents)?;
         let meta=dir.symlink_metadata(name)?;anyhow::ensure!(meta.is_file()||meta.is_dir(),"not regular file or directory");
-        if b.action=="move"{
+        if matches!(b.action.as_str(),"move"|"copy"){
             let target=b.new_name.as_deref().ok_or_else(||anyhow::anyhow!("missing target"))?;
             let p=parts(target)?;let (new,parents)=p.split_last().ok_or_else(||anyhow::anyhow!("empty target"))?;
             let dest=walk(root(&app2,&u)?,parents)?;
             anyhow::ensure!(matches!(dest.symlink_metadata(new),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"destination exists");
-            dir.rename(name,&dest,new)?;
+            if b.action=="copy"{
+                anyhow::ensure!(meta.is_file(),"only regular files can be copied");
+                let mut input=open_file(root(&app2,&u)?,&b.path)?;
+                let size=input.metadata()?.len();
+                anyhow::ensure!(size<=1024*1024*1024,"copy exceeds 1 GiB limit");
+                let mut options=OpenOptions::new();options.write(true).create_new(true).follow(FollowSymlinks::No);
+                let mut output=dest.open_with(new,&options)?;
+                let result=(||->anyhow::Result<()>{
+                    let copied=std::io::copy(&mut (&mut input).take(size+1),&mut output)?;
+                    anyhow::ensure!(copied==size,"source changed during copy");
+                    output.sync_all()?;Ok(())
+                })();
+                drop(output);
+                if let Err(e)=result{let _=dest.remove_file(new);return Err(e)}
+            }else{dir.rename(name,&dest,new)?;}
         }else if let Some(new)=b.new_name{
             anyhow::ensure!(matches!(dir.symlink_metadata(&new),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"destination exists");
             dir.rename(name,&dir,&new)?;
