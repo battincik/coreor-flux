@@ -188,6 +188,8 @@ class Smoke(unittest.TestCase):
                     (account_root/"movie.mp4").write_bytes(b"fixture")
                     self.assertEqual(req("/files/mutate",{"action":"copy","path":"movie.mp4","new_name":"copy.mp4"},operator)[0],204)
                     self.assertEqual((account_root/"copy.mp4").read_bytes(),b"fixture")
+                    self.assertEqual(req("/files/usage",token=operator),(200,{"path":"","bytes":14,"files":2,"folders":0,"truncated":False}))
+                    self.assertEqual(req("/files/usage?path=../",token=operator)[0],400)
                     self.assertEqual(req("/files/mutate",{"action":"copy","path":"movie.mp4","new_name":"copy.mp4"},operator)[0],400)
                     self.assertEqual(req("/files/mutate",{"action":"copy","path":"movie.mp4","new_name":"../escape.mp4"},operator)[0],400)
                     self.assertEqual(req("/files/mutate",{"action":"delete","path":"copy.mp4"},operator)[0],204)

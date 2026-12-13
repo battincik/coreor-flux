@@ -50,6 +50,35 @@ pub async fn list(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->
     }).await.map_err(internal)?.map_err(invalid)?;
     Ok(Json(result))
 }
+// Bounded, capability-scoped traversal: report logical file sizes, never follow links.
+fn scan(dir:Dir,depth:usize,visited:&mut usize,bytes:&mut u64,files:&mut u64,folders:&mut u64,truncated:&mut bool)->anyhow::Result<()>{
+    for entry in dir.entries()?{
+        if *visited>=20000{*truncated=true;return Ok(())}
+        *visited+=1;
+        let entry=entry?;
+        let ty=entry.file_type()?;
+        let name=entry.file_name();
+        if ty.is_file(){*files+=1;*bytes=bytes.saturating_add(entry.metadata()?.len());}
+        else if ty.is_dir(){
+            *folders+=1;
+            if depth>=32{*truncated=true;continue}
+            scan(dir.open_dir_nofollow(&name)?,depth+1,visited,bytes,files,folders,truncated)?;
+        }
+    }
+    Ok(())
+}
+pub async fn usage(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Json<Value>>{
+    let u=authorize(&app,&h)?;
+    // Share the existing mutation gate to bound concurrent scans and copies.
+    let _guard=app.0.mutations.try_lock().map_err(|_|ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))?;
+    let result=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
+        let dir=walk(root(&app,&u)?,&parts(&q.path)?)?;
+        let(mut visited,mut bytes,mut files,mut folders,mut truncated)=(0,0,0,0,false);
+        scan(dir,0,&mut visited,&mut bytes,&mut files,&mut folders,&mut truncated)?;
+        Ok(json!({"path":q.path,"bytes":bytes,"files":files,"folders":folders,"truncated":truncated}))
+    }).await.map_err(internal)?.map_err(invalid)?;
+    Ok(Json(result))
+}
 #[derive(Deserialize)]pub struct Mkdir{path:String}
 pub async fn mkdir(State(app):State<App>,h:HeaderMap,Json(q):Json<Mkdir>)->ApiResult<StatusCode>{
     let u=authorize(&app,&h)?;if u.role=="viewer"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
