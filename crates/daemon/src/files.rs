@@ -33,7 +33,7 @@ fn open_file(dir:Dir,path:&str)->anyhow::Result<std::fs::File>{
     let file=dir.open_with(name,&opts)?;
     anyhow::ensure!(file.metadata()?.is_file(),"not a regular file");Ok(file.into_std())
 }
-#[derive(Deserialize)]pub struct FileQuery{#[serde(default)]path:String,#[serde(default)]inline:bool,#[serde(default)]subtitle:bool,#[serde(default)]transcode:bool}
+#[derive(Deserialize)]pub struct FileQuery{#[serde(default)]path:String,#[serde(default)]inline:bool,#[serde(default)]subtitle:bool,#[serde(default)]transcode:bool,quality:Option<String>}
 pub async fn list(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Json<Value>>{
     let u=authorize(&app,&h)?;
     let result=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
@@ -71,6 +71,7 @@ pub async fn usage(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)-
     let u=authorize(&app,&h)?;
     // Share the existing mutation gate to bound concurrent scans and copies.
     let _guard=app.0.mutations.try_lock().map_err(|_|ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))?;
+    let app=app.clone();
     let result=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
         let dir=walk(root(&app,&u)?,&parts(&q.path)?)?;
         let(mut visited,mut bytes,mut files,mut folders,mut truncated)=(0,0,0,0,false);
@@ -147,6 +148,38 @@ pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->Api
     }).await.map_err(internal)?.map_err(invalid)?;
     audit_event(&app,Some(actor),event);Ok(StatusCode::NO_CONTENT)
 }
+fn media_scan(dir:Dir,prefix:&str,depth:usize,visited:&mut usize,items:&mut Vec<Value>,truncated:&mut bool)->anyhow::Result<()>{
+    for entry in dir.entries()?{
+        if *visited>=20000||items.len()>=1000{*truncated=true;return Ok(())}
+        *visited+=1;
+        let entry=entry?;let ty=entry.file_type()?;
+        let Some(name)=entry.file_name().to_str().map(str::to_owned)else{continue};
+        let path=if prefix.is_empty(){name.clone()}else{format!("{prefix}/{name}")};
+        if parts(&path).is_err(){continue}
+        if ty.is_dir(){
+            if depth>=32{*truncated=true;continue}
+            media_scan(dir.open_dir_nofollow(&name)?,&path,depth+1,visited,items,truncated)?;
+        }else if ty.is_file(){
+            let kind=if let Some(m)=mime(&path){m.split('/').next().unwrap_or("")}
+                else if matches!(Path::new(&path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mkv"|"avi"|"ts"){"transcode"}else{continue};
+            items.push(json!({"path":path,"kind":kind,"size":entry.metadata()?.len()}));
+        }
+    }
+    Ok(())
+}
+pub async fn library(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Json<Value>>{
+    let u=authorize(&app,&h)?;
+    let _guard=app.0.mutations.try_lock().map_err(|_|ErrCode(StatusCode::TOO_MANY_REQUESTS,"rate_limited"))?;
+    let app=app.clone();
+    let result=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
+        let dir=walk(root(&app,&u)?,&parts(&q.path)?)?;
+        let(mut visited,mut items,mut truncated)=(0,Vec::new(),false);
+        media_scan(dir,&q.path,0,&mut visited,&mut items,&mut truncated)?;
+        items.sort_by(|a,b|a["path"].as_str().cmp(&b["path"].as_str()));
+        Ok(json!({"items":items,"truncated":truncated}))
+    }).await.map_err(internal)?.map_err(invalid)?;
+    Ok(Json(result))
+}
 fn is_media(path:&str)->bool{mime(path).is_some_and(|v|v.starts_with("audio/")||v.starts_with("video/"))}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Position{path:String,seconds:u64}
 pub async fn recent(State(app):State<App>,h:HeaderMap)->ApiResult<Json<Value>>{
@@ -208,7 +241,7 @@ fn disposition(path:&str,inline:bool)->String{
 }
 pub async fn content(State(app):State<App>,h:HeaderMap,Query(q):Query<FileQuery>)->ApiResult<Response>{
     let u=authorize(&app,&h)?;
-    if q.transcode{if q.subtitle||!matches!(Path::new(&q.path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mkv"|"webm"|"mp4"|"m4v"|"avi"|"ts"){return Err(invalid(()))}let app2=app.clone();let file=tokio::task::spawn_blocking(move||open_file(root(&app2,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;return super::transcode::stream(&app,file).await}
+    if q.transcode{if q.subtitle||!matches!(Path::new(&q.path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mkv"|"webm"|"mp4"|"m4v"|"avi"|"ts"){return Err(invalid(()))}let app2=app.clone();let file=tokio::task::spawn_blocking(move||open_file(root(&app2,&u)?,&q.path)).await.map_err(internal)?.map_err(invalid)?;return super::transcode::stream(&app,file,q.quality.as_deref()).await}
     if q.subtitle{let path=q.path;let text=tokio::task::spawn_blocking(move||{let file=open_file(root(&app,&u)?,&path)?;subtitle_text(&path,file)}).await.map_err(internal)?.map_err(invalid)?;return Ok(([(header::CONTENT_TYPE,"text/vtt; charset=utf-8")],text).into_response())}
     let disposition=disposition(&q.path,q.inline);
     let content_type=if q.inline{mime(&q.path).ok_or_else(||invalid(()))?}else{"application/octet-stream"};

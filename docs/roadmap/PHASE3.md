@@ -21,3 +21,7 @@ Phase 2 default-engine switch and physical LAN qualification are intentionally d
 - Complete audit coverage, role isolation and cross-platform regression tests.
 
 No phase completion until mandatory gates are verified.
+
+## Latest implementation increment
+- Bounded directory usage and media library scans, Turkish/English UI, direct playback and three fixed FFmpeg quality profiles.
+- Remaining: real TLS/provider acceptance, passkeys, advanced API scopes, quotas, transcode seeking/hardware acceleration, bulk operations and final regression.
