@@ -27,3 +27,5 @@ No phase completion until mandatory gates are verified.
 - Remaining: real TLS/provider acceptance, passkeys, advanced API scopes, quotas, transcode seeking/hardware acceleration, bulk operations and final regression.
 
 - Multi-selection and bounded batch file copy/move/delete with independent outcomes implemented; recursive directory copying and durable jobs still outstanding.
+
+- Bounded recursive folder copy implemented; durable jobs and cross-device move remain outstanding.

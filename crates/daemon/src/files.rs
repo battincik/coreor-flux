@@ -106,6 +106,43 @@ fn protected_path(app:&App,u:&super::accounts::User,path:&str)->anyhow::Result<s
     let base=if u.role=="admin"{app.0.root.clone()}else{app.0.root.join(format!("user-{}",u.id))};
     Ok(base.join(p.join("/")))
 }
+struct CopyBudget{bytes:u64,entries:usize}
+fn copy_entry(src:&Dir,name:&str,dest:&Dir,new:&str,depth:usize,budget:&mut CopyBudget)->anyhow::Result<()>{
+    anyhow::ensure!(depth<=32&&budget.entries<2000,"copy traversal limit");
+    budget.entries+=1;
+    let meta=src.symlink_metadata(name)?;
+    if meta.is_file(){
+        let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let input=src.open_with(name,&opts)?;
+        let meta=input.metadata()?;anyhow::ensure!(meta.is_file(),"not a regular file");
+        let size=meta.len();anyhow::ensure!(size<=budget.bytes,"copy exceeds 1 GiB limit");
+        budget.bytes-=size;
+        let mut opts=OpenOptions::new();opts.write(true).create_new(true).follow(FollowSymlinks::No);
+        let mut output=dest.open_with(new,&opts)?;
+        let result=(||->anyhow::Result<()>{
+            let copied=std::io::copy(&mut input.take(size+1),&mut output)?;
+            anyhow::ensure!(copied==size,"source changed during copy");
+            output.sync_all()?;Ok(())
+        })();
+        drop(output);
+        if let Err(e)=result{let _=dest.remove_file(new);return Err(e)}
+    }else if meta.is_dir(){
+        let source=src.open_dir_nofollow(name)?;
+        dest.create_dir(new)?;
+        let result=(||->anyhow::Result<()>{
+            let target=dest.open_dir_nofollow(new)?;
+            for entry in source.entries()?{
+                let entry=entry?;
+                let name=entry.file_name();let name=name.to_str().ok_or_else(||anyhow::anyhow!("non-UTF8 filename"))?;
+                anyhow::ensure!(parts(name)?.len()==1,"invalid filename");
+                copy_entry(&source,name,&target,name,depth+1,budget)?;
+            }
+            Ok(())
+        })();
+        if let Err(e)=result{let _=dest.remove_dir_all(new);return Err(e)}
+    }else{anyhow::bail!("unsupported source entry")}
+    Ok(())
+}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Mutate{path:String,action:String,new_name:Option<String>}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Batch{operations:Vec<Mutate>}
 pub async fn batch(State(app):State<App>,h:HeaderMap,Json(b):Json<Batch>)->ApiResult<Json<Value>>{
@@ -141,19 +178,8 @@ pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->Api
             let dest=walk(root(&app2,&u)?,parents)?;
             anyhow::ensure!(matches!(dest.symlink_metadata(new),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"destination exists");
             if b.action=="copy"{
-                anyhow::ensure!(meta.is_file(),"only regular files can be copied");
-                let mut input=open_file(root(&app2,&u)?,&b.path)?;
-                let size=input.metadata()?.len();
-                anyhow::ensure!(size<=1024*1024*1024,"copy exceeds 1 GiB limit");
-                let mut options=OpenOptions::new();options.write(true).create_new(true).follow(FollowSymlinks::No);
-                let mut output=dest.open_with(new,&options)?;
-                let result=(||->anyhow::Result<()>{
-                    let copied=std::io::copy(&mut (&mut input).take(size+1),&mut output)?;
-                    anyhow::ensure!(copied==size,"source changed during copy");
-                    output.sync_all()?;Ok(())
-                })();
-                drop(output);
-                if let Err(e)=result{let _=dest.remove_file(new);return Err(e)}
+                let mut budget=CopyBudget{bytes:1024*1024*1024,entries:0};
+                copy_entry(&dir,name,&dest,new,0,&mut budget)?;
             }else{dir.rename(name,&dest,new)?;}
         }else if let Some(new)=b.new_name{
             anyhow::ensure!(matches!(dir.symlink_metadata(&new),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"destination exists");
