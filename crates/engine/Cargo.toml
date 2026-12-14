@@ -14,7 +14,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tempfile = "3"
 
 [features]
-default = []
+default = ["native-engine"]
 native-engine = ["dep:frostwire-rlibtorrent", "dep:frostwire-rlibtorrent-sys", "dep:rusqlite"]
 
 [dependencies.frostwire-rlibtorrent]

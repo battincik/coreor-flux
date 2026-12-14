@@ -5,10 +5,11 @@ Lightweight, secure, local-first Rust torrent client. Apache-2.0.
 **Development snapshot — not a production release.** Use localhost only. V1 development uses one branch (`v1`) and one draft PR to `main`. No demo data or claims of completed features without verification.
 
 ## Run locally
+The default daemon requires the native C++ build prerequisites described below. Use `--no-default-features` explicitly for a legacy-only development build.
 ```sh
 npm --prefix apps/web install
 npm --prefix apps/web run build
-cargo test --workspace
+cargo test --workspace --no-default-features
 cargo run -p fluxd -- --port 9091 --data ./data --downloads ./downloads
 ```
 Open http://127.0.0.1:9091 and enter the one-time setup code printed locally. VPN-required mode remains locked until real enforcement is available. Do not expose the port via tunnels. The Tauri shell is a preliminary separate crate and requires a running daemon.
@@ -27,8 +28,8 @@ Optional CLI parameters: `--peer-port 51413` enables incoming TCP/uTP on the dis
 ### Phase 3 development access
 After completing setup locally, an administrator may start with `--remote-origin https://your-host.example` and configure a trusted reverse proxy to `http://127.0.0.1:9091`, preserving Host. The daemon always binds loopback. Non-local writes require the exact HTTPS Origin; remote setup is denied. Forwarded client-IP headers are not trusted as authentication. This is a development-only private-network integration; do not expose publicly until security gates pass. Accounts and sessions are local; the first username is `admin`.
 
-### Native engine development build (Linux qualification)
-`cargo run -p fluxd --features native-engine -- --data ./native-data --downloads ./native-downloads` builds the actual daemon against libtorrent. Use a fresh data and download directory. Do not reuse librqbit state until migration is implemented. Native build requires C++17, CMake, Boost headers and OpenSSL development libraries. Native backend tests are a separate CI job; this is not a stable distribution.
+### Default native engine and legacy compatibility
+`cargo run -p fluxd -- --data ./native-data --downloads ./native-downloads` builds against libtorrent by default. Use a fresh data and download directory, or explicitly migrate existing librqbit data using the offline migration procedure below. `cargo run -p fluxd --no-default-features -- --data ./legacy-data --downloads ./legacy-downloads` remains available for legacy compatibility and migration preparation. Native build requires C++17, CMake, Boost headers and OpenSSL development libraries. Native backend tests are a separate CI job; this is not a stable distribution.
 
 Authenticated `/api/events` WebSocket uses subprotocols `flux.v1` and `auth.<session token>`; browser uses same-origin WS/WSS and falls back to HTTP when unavailable. The remote access screen reads local tunnel-client status only; no command execution endpoint accepts arbitrary input.
 

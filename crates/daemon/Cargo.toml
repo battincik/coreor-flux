@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
-flux-engine = { path = "../engine" }
+flux-engine = { path = "../engine", default-features = false }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
@@ -35,5 +35,5 @@ rpassword = "7"
 tempfile = "3"
 
 [features]
-default = []
+default = ["native-engine"]
 native-engine = ["flux-engine/native-engine"]

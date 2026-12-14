@@ -62,7 +62,7 @@ jobs:
           python-version: '3.12'
       - name: Build daemon
         timeout-minutes: 12
-        run: cargo build -p fluxd
+        run: cargo build -p fluxd --no-default-features
       - name: Install web dependencies
         working-directory: apps/web
         timeout-minutes: 4

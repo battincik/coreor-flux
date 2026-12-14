@@ -7,3 +7,8 @@
 6. Release: signed updater, rollback, custom installer, all packages, portable/headless/Docker, SBOM, 168-hour stability, benchmarks and documentation.
 
 Each phase requires passing tests before being marked complete. Stable release requires every V1 feature implemented, no demos, no known critical/high security defects, verified rollback, full translation coverage and real platform tests.
+
+## Implementation status (not release acceptance)
+- Phase 1: foundation implementation complete; real sign-in/reboot and packaged acceptance remain pending.
+- Phase 2: native libtorrent selected as the default build, legacy compatibility remains explicit; physical LAN and current-revision regression acceptance remain pending.
+- Phase 3: active implementation. No release or test gate is waived.
