@@ -274,13 +274,14 @@ jobs:
           if ($sys.Count -ne 1) { throw 'Expected exactly one pinned native source' }
           $source = Split-Path $sys[0].manifest_path
           "FLUX_RLT_SOURCE=$source" >> $env:GITHUB_ENV
-          $hash = (Get-FileHash "$source/libtorrent/REVISION").Hash
+          $fingerprints = @("Cargo.toml","libtorrent/REVISION","native/CMakeLists.txt","native/rlt.cpp","native/rlt.h") | ForEach-Object { (Get-FileHash "$source/$_").Hash }
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(($fingerprints -join ':'))))
           "key=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/cache/restore@v4
         id: native-cache
         with:
           path: .native-ci
-          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+          key: windows-native-cmake-v2-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
       - name: Build native C++ once (MSVC)
         if: steps.native-cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -308,7 +309,7 @@ jobs:
         if: steps.native-cache.outputs.cache-hit != 'true'
         with:
           path: .native-ci
-          key: windows-native-cmake-v1-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
+          key: windows-native-cmake-v2-${{ steps.abi.outputs.key }}-${{ steps.native-source.outputs.key }}
       - name: Actual protocol qualification
         shell: pwsh
         timeout-minutes: 8

@@ -12,7 +12,7 @@ assert len(items)==1 and items[0]["version"]=="0.2.0",items
 print("FLUX_RLT_SOURCE="+str(pathlib.Path(items[0]["manifest_path"]).parent))
 PY
     source_dir="$(sed -n 's/^FLUX_RLT_SOURCE=//p' "$GITHUB_ENV" | tail -1)"
-    key="$( { echo "native-ci-v1"; cat "$source_dir/libtorrent/REVISION"; sha256sum "$source_dir/native/CMakeLists.txt" "$source_dir/native/rlt.cpp" "$source_dir/native/rlt.h" scripts/ci/native-prebuild.sh; c++ --version; cmake --version; dpkg-query -W libboost-dev libssl-dev; rustc -Vv; } | sha256sum | cut -d' ' -f1)"
+    key="$( { echo "native-ci-v2"; sha256sum "$source_dir/Cargo.toml"; cat "$source_dir/libtorrent/REVISION"; sha256sum "$source_dir/native/CMakeLists.txt" "$source_dir/native/rlt.cpp" "$source_dir/native/rlt.h" scripts/ci/native-prebuild.sh; c++ --version; cmake --version; dpkg-query -W libboost-dev libssl-dev; rustc -Vv; } | sha256sum | cut -d' ' -f1)"
     echo "key=$key" >> "$GITHUB_OUTPUT"
     ;;
   build)

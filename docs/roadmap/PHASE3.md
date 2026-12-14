@@ -25,3 +25,5 @@ No phase completion until mandatory gates are verified.
 ## Latest implementation increment
 - Bounded directory usage and media library scans, Turkish/English UI, direct playback and three fixed FFmpeg quality profiles.
 - Remaining: real TLS/provider acceptance, passkeys, advanced API scopes, quotas, transcode seeking/hardware acceleration, bulk operations and final regression.
+
+- Multi-selection and bounded batch file copy/move/delete with independent outcomes implemented; recursive directory copying and durable jobs still outstanding.

@@ -107,6 +107,21 @@ fn protected_path(app:&App,u:&super::accounts::User,path:&str)->anyhow::Result<s
     Ok(base.join(p.join("/")))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Mutate{path:String,action:String,new_name:Option<String>}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub struct Batch{operations:Vec<Mutate>}
+pub async fn batch(State(app):State<App>,h:HeaderMap,Json(b):Json<Batch>)->ApiResult<Json<Value>>{
+    let u=authorize(&app,&h)?;
+    if u.role=="viewer"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
+    if b.operations.is_empty()||b.operations.len()>20{return Err(invalid(()))}
+    // Sequential, independent outcomes; not a transaction. Never retry automatically.
+    let mut results=Vec::with_capacity(b.operations.len());
+    for operation in b.operations{
+        let path=operation.path.clone();
+        let status=match mutate(State(app.clone()),h.clone(),Json(operation)).await{Ok(code)=>code,Err(e)=>e.0};
+        results.push(json!({"path":path,"status":status.as_u16(),"ok":status.is_success()}));
+        if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{break}
+    }
+    Ok(Json(json!({"results":results})))
+}
 pub async fn mutate(State(app):State<App>,h:HeaderMap,Json(b):Json<Mutate>)->ApiResult<StatusCode>{
     let u=authorize(&app,&h)?;if u.role=="viewer"{return Err(ErrCode(StatusCode::FORBIDDEN,"forbidden"))}
     let _guard=app.0.mutations.lock().await;

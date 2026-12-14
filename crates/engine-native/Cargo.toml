@@ -8,5 +8,6 @@ publish = false
 [dependencies]
 anyhow = "1"
 frostwire-rlibtorrent = "=0.2.0"
+frostwire-rlibtorrent-sys = "=0.2.0"
 [dev-dependencies]
 tempfile = "3"
